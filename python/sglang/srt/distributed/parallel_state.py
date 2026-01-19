@@ -229,6 +229,7 @@ class GroupCoordinator:
         group_name: Optional[str] = None,
         pynccl_use_current_stream: bool = False,
         gloo_timeout: timedelta = timedelta(seconds=120 * 60),
+        extend_group: bool = False,
     ):
         # Set group info
         group_name = group_name or "anonymous"
@@ -263,15 +264,19 @@ class GroupCoordinator:
             if "mooncake" in torch_distributed_backend:
                 from mooncake.ep import MooncakeBackendOptions
 
+                if len(ranks) == 1:
+                    # Bypass the extension procedure
+                    extend_group = False
+
                 device_group = torch.distributed.new_group(
                     ranks,
                     backend="mooncake",
-                    pg_options=MooncakeBackendOptions(active_ranks),
+                    pg_options=MooncakeBackendOptions(active_ranks, extend_group),
                 )
                 cpu_group = torch.distributed.new_group(
                     ranks,
                     backend="mooncake-cpu",
-                    pg_options=MooncakeBackendOptions(active_ranks_cpu),
+                    pg_options=MooncakeBackendOptions(active_ranks_cpu, extend_group),
                 )
             else:
                 device_group = torch.distributed.new_group(
@@ -1393,7 +1398,7 @@ def get_world_group() -> GroupCoordinator:
 
 
 def init_world_group(
-    ranks: List[int], local_rank: int, backend: str
+    ranks: List[int], local_rank: int, backend: str, extend_group: bool = False
 ) -> GroupCoordinator:
     return GroupCoordinator(
         group_ranks=[ranks],
@@ -1407,6 +1412,7 @@ def init_world_group(
         use_xpu_communicator=False,
         use_npu_communicator=False,
         group_name="world",
+        extend_group=extend_group,
     )
 
 
@@ -1421,6 +1427,7 @@ def init_model_parallel_group(
     use_mscclpp_allreduce: Optional[bool] = None,
     pynccl_use_current_stream: bool = True,
     use_torch_symm_mem_allreduce: Optional[bool] = None,
+    extend_group: bool = False,
 ) -> GroupCoordinator:
     if use_custom_allreduce is None:
         use_custom_allreduce = _ENABLE_CUSTOM_ALL_REDUCE
@@ -1446,6 +1453,7 @@ def init_model_parallel_group(
         use_message_queue_broadcaster=use_message_queue_broadcaster,
         group_name=group_name,
         pynccl_use_current_stream=pynccl_use_current_stream,
+        extend_group=extend_group,
     )
 
 
@@ -1599,6 +1607,7 @@ def init_distributed_environment(
     local_rank: int = -1,
     backend: str = "nccl",
     timeout: Optional[int] = None,
+    extend_group: bool = False,
 ):
     logger.debug(
         "world_size=%d rank=%d local_rank=%d " "distributed_init_method=%s backend=%s",
@@ -1629,6 +1638,9 @@ def init_distributed_environment(
             assert timeout > 0, "timeout must be positive"
             timeout = timedelta(seconds=timeout)
 
+        from mooncake.ep import MooncakeBackendOptions
+
+        active_ranks = torch.ones(world_size, dtype=torch.int32, device="cuda")
         # this backend is used for WORLD
         torch.distributed.init_process_group(
             backend=backend,
@@ -1636,6 +1648,7 @@ def init_distributed_environment(
             world_size=world_size,
             rank=rank,
             timeout=timeout,
+            pg_options=MooncakeBackendOptions(active_ranks, extend_group),
         )
 
     # set the local rank
@@ -1651,7 +1664,7 @@ def init_distributed_environment(
     global _WORLD
     if _WORLD is None:
         ranks = list(range(torch.distributed.get_world_size()))
-        _WORLD = init_world_group(ranks, local_rank, backend)
+        _WORLD = init_world_group(ranks, local_rank, backend, extend_group=extend_group)
     else:
         assert (
             _WORLD.world_size == torch.distributed.get_world_size()
@@ -1667,6 +1680,7 @@ def initialize_model_parallel(
     moe_data_model_parallel_size: int = 1,
     backend: Optional[str] = None,
     duplicate_tp_group: bool = False,
+    extend_group: bool = False,
 ) -> None:
     """
     Initialize model parallel groups.
@@ -1748,6 +1762,7 @@ def initialize_model_parallel(
         ),
         group_name="tp",
         pynccl_use_current_stream=duplicate_tp_group,
+        extend_group=extend_group,
     )
 
     if duplicate_tp_group:
@@ -1764,6 +1779,7 @@ def initialize_model_parallel(
             ),
             group_name="pdmux_prefill_tp",
             pynccl_use_current_stream=True,
+            extend_group=extend_group,
         )
         if _TP.pynccl_comm:
             _TP.pynccl_comm.disabled = False
@@ -1801,6 +1817,7 @@ def initialize_model_parallel(
             get_world_group().local_rank,
             backend,
             group_name="attn_cp",
+            extend_group=extend_group,
         )
 
     from sglang.srt.layers.sampler import SYNC_TOKEN_IDS_ACROSS_TP
@@ -1834,6 +1851,7 @@ def initialize_model_parallel(
             use_custom_allreduce=False,
             use_torch_symm_mem_allreduce=False,
             group_name="attention_tp",
+            extend_group=extend_group,
         )
 
     moe_ep_size = expert_model_parallel_size
@@ -1860,6 +1878,7 @@ def initialize_model_parallel(
             get_world_group().local_rank,
             backend,
             group_name="moe_dp",
+            extend_group=extend_group,
         )
 
     global _MOE_EP
@@ -1885,6 +1904,7 @@ def initialize_model_parallel(
             get_world_group().local_rank,
             backend,
             group_name="moe_ep",
+            extend_group=extend_group,
         )
 
     global _MOE_TP
@@ -1911,6 +1931,7 @@ def initialize_model_parallel(
             get_world_group().local_rank,
             backend,
             group_name="moe_tp",
+            extend_group=extend_group,
         )
 
     # Build the pipeline model-parallel groups.
@@ -1930,6 +1951,7 @@ def initialize_model_parallel(
         backend,
         use_custom_allreduce=False,
         group_name="pp",
+        extend_group=extend_group,
     )
 
 
