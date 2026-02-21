@@ -629,6 +629,504 @@ class MambaAttnBackendBase(AttentionBackend):
                 ]
 
 
+<<<<<<< HEAD
+=======
+class KimiLinearAttnBackend(MambaAttnBackendBase):
+    """Attention backend using Mamba kernel."""
+
+    def forward_decode(
+        self,
+        layer: RadixLinearAttention,
+        mixed_qkv: torch.Tensor,
+        a: torch.Tensor,
+        b: torch.Tensor,
+        **kwargs,
+    ):
+        q_proj_states, k_proj_states, v_proj_states = torch.split(
+            mixed_qkv,
+            [layer.q_dim, layer.k_dim, layer.v_dim],
+            dim=-1,
+        )
+
+        q_conv_weights, k_conv_weights, v_conv_weights = layer.conv_weights
+        q_conv_bias, k_conv_bias, v_conv_bias = layer.bias
+
+        layer_cache = self.req_to_token_pool.mamba2_layer_cache(layer.layer_id)
+        q_conv_state, k_conv_state, v_conv_state = layer_cache.conv
+        ssm_states = layer_cache.temporal
+        query_start_loc = self.forward_metadata.query_start_loc
+        cache_indices = self.forward_metadata.mamba_cache_indices
+
+        q_conv_state = q_conv_state.transpose(-1, -2)
+        k_conv_state = k_conv_state.transpose(-1, -2)
+        v_conv_state = v_conv_state.transpose(-1, -2)
+
+        q = causal_conv1d_update(
+            q_proj_states,
+            q_conv_state,
+            q_conv_weights,
+            q_conv_bias,
+            activation="silu",
+            conv_state_indices=cache_indices,
+        )
+        k = causal_conv1d_update(
+            k_proj_states,
+            k_conv_state,
+            k_conv_weights,
+            k_conv_bias,
+            activation="silu",
+            conv_state_indices=cache_indices,
+        )
+        v = causal_conv1d_update(
+            v_proj_states,
+            v_conv_state,
+            v_conv_weights,
+            v_conv_bias,
+            activation="silu",
+            conv_state_indices=cache_indices,
+        )
+
+        q = rearrange(q, "n (h d) -> 1 n h d", d=layer.head_q_dim)
+        k = rearrange(k, "n (h d) -> 1 n h d", d=layer.head_k_dim)
+        v = rearrange(v, "n (h d) -> 1 n h d", d=layer.head_v_dim)
+
+        return fused_sigmoid_gating_delta_rule_update(
+            A_log=layer.A_log,
+            dt_bias=layer.dt_bias,
+            q=q,
+            k=k,
+            v=v,
+            a=a,
+            b=b,
+            initial_state_source=ssm_states,
+            initial_state_indices=cache_indices,
+            cu_seqlens=query_start_loc,
+            use_qk_l2norm_in_kernel=True,
+            softplus_beta=1.0,
+            softplus_threshold=20.0,
+            is_kda=True,
+        )
+
+    def forward_extend(
+        self,
+        layer: RadixLinearAttention,
+        forward_batch: ForwardBatch,
+        mixed_qkv: torch.Tensor,
+        a: torch.Tensor,
+        b: torch.Tensor,
+        **kwargs,  # Unused, for compatibility with HybridLinearAttnBackend
+    ):
+        from sglang.srt.layers.attention.mamba.causal_conv1d_triton import (
+            causal_conv1d_fn,
+        )
+
+        q_proj_states, k_proj_states, v_proj_states = torch.split(
+            mixed_qkv,
+            [layer.q_dim, layer.k_dim, layer.v_dim],
+            dim=-1,
+        )
+
+        q_conv_weights, k_conv_weights, v_conv_weights = layer.conv_weights
+        q_conv_bias, k_conv_bias, v_conv_bias = layer.bias
+
+        query_start_loc = self.forward_metadata.query_start_loc
+        cache_indices = self.forward_metadata.mamba_cache_indices
+
+        mamba_cache_params = self.req_to_token_pool.mamba2_layer_cache(layer.layer_id)
+        conv_state_q, conv_state_k, conv_state_v = mamba_cache_params.conv
+        # deal with strides
+        conv_state_q = conv_state_q.transpose(-1, -2)
+        conv_state_k = conv_state_k.transpose(-1, -2)
+        conv_state_v = conv_state_v.transpose(-1, -2)
+
+        ssm_states = mamba_cache_params.temporal
+
+        has_initial_state = forward_batch.extend_prefix_lens > 0
+
+        q_proj_states = q_proj_states.transpose(0, 1)
+        k_proj_states = k_proj_states.transpose(0, 1)
+        v_proj_states = v_proj_states.transpose(0, 1)
+
+        q = causal_conv1d_fn(
+            q_proj_states,
+            q_conv_weights,
+            q_conv_bias,
+            activation="silu",
+            conv_states=conv_state_q,
+            has_initial_state=has_initial_state,
+            cache_indices=cache_indices,
+            query_start_loc=query_start_loc,
+            seq_lens_cpu=forward_batch.extend_seq_lens_cpu,
+        ).transpose(0, 1)
+
+        k = causal_conv1d_fn(
+            k_proj_states,
+            k_conv_weights,
+            k_conv_bias,
+            activation="silu",
+            conv_states=conv_state_k,
+            has_initial_state=has_initial_state,
+            cache_indices=cache_indices,
+            query_start_loc=query_start_loc,
+            seq_lens_cpu=forward_batch.extend_seq_lens_cpu,
+        ).transpose(0, 1)
+
+        v = causal_conv1d_fn(
+            v_proj_states,
+            v_conv_weights,
+            v_conv_bias,
+            activation="silu",
+            conv_states=conv_state_v,
+            has_initial_state=has_initial_state,
+            cache_indices=cache_indices,
+            query_start_loc=query_start_loc,
+            seq_lens_cpu=forward_batch.extend_seq_lens_cpu,
+        ).transpose(0, 1)
+
+        q = rearrange(q, "n (h d) -> 1 n h d", d=layer.head_q_dim)
+        k = rearrange(k, "n (h d) -> 1 n h d", d=layer.head_k_dim)
+        v = rearrange(v, "n (h d) -> 1 n h d", d=layer.head_v_dim)
+
+        core_attn_out = chunk_kda(
+            q=q,
+            k=k,
+            v=v,
+            g=a,
+            beta=b,
+            initial_state=ssm_states,
+            initial_state_indices=cache_indices,
+            use_qk_l2norm_in_kernel=True,
+            cu_seqlens=query_start_loc,
+        )
+
+        return core_attn_out
+
+
+class GDNAttnBackend(MambaAttnBackendBase):
+    """Attention backend using Mamba kernel."""
+
+    def __init__(self, model_runner: ModelRunner):
+        super().__init__(model_runner)
+        self.conv_states_shape = (
+            model_runner.req_to_token_pool.mamba_pool.mamba_cache.conv[0].shape
+        )
+        if not is_cpu() and not is_npu():
+            assert (
+                self.conv_states_shape[-1] < FLA_CHUNK_SIZE
+            ), f"{self.conv_states_shape[-1]=} should be less than {FLA_CHUNK_SIZE}"
+
+        gdn_backend = get_global_server_args().gdn_backend
+
+        if gdn_backend == "flashinfer":
+            try:
+                from flashinfer.gdn_decode import gated_delta_rule_mtp
+
+                self._flashinfer_mtp = gated_delta_rule_mtp
+                rank0_log("FlashInfer GDN decode/MTP enabled.")
+            except ImportError:
+                rank0_log(
+                    "FlashInfer GDN backend requested but not available "
+                    "(missing flashinfer.gdn_decode). Falling back to FLA decode kernel."
+                )
+                gdn_backend = "triton"
+                self._flashinfer_mtp = None
+        else:
+            self._flashinfer_mtp = None
+
+        self._gdn_backend = gdn_backend
+
+        use_cutedsl = gdn_backend == "cutedsl"
+        if use_cutedsl and cutedsl_fused_sigmoid_gating_delta_rule_update is None:
+            rank0_log(
+                "CuTe DSL GDN decode requested but unavailable "
+                "(missing cuda.bindings). Falling back to FLA decode kernel."
+            )
+            use_cutedsl = False
+            self._gdn_backend = "triton"
+        rank0_log(f"GDN backend: {self._gdn_backend}")
+        self._kernel_func = (
+            cutedsl_fused_sigmoid_gating_delta_rule_update
+            if use_cutedsl
+            else fused_sigmoid_gating_delta_rule_update
+        )
+
+    def forward_decode(
+        self,
+        layer: RadixLinearAttention,
+        forward_batch: ForwardBatch,
+        mixed_qkv: torch.Tensor,
+        a: torch.Tensor,
+        b: torch.Tensor,
+        **kwargs,  # Unused, for compatibility with HybridLinearAttnBackend
+    ):
+        layer_cache = self.req_to_token_pool.mamba2_layer_cache(layer.layer_id)
+        conv_states = layer_cache.conv[0]
+        ssm_states = layer_cache.temporal
+        query_start_loc = self.forward_metadata.query_start_loc
+        cache_indices = self.forward_metadata.mamba_cache_indices
+        mixed_qkv = causal_conv1d_update(
+            mixed_qkv,
+            conv_states,
+            layer.conv_weights,
+            layer.bias,
+            layer.activation,
+            conv_state_indices=cache_indices,
+        )
+
+        query, key, value = torch.split(
+            mixed_qkv,
+            [layer.q_dim, layer.k_dim, layer.v_dim],
+            dim=-1,
+        )
+
+        bs = forward_batch.batch_size
+
+        if self._gdn_backend == "flashinfer":
+            # FlashInfer expects [B, T, H, D] layout (T=1 for decode)
+            query = query.view(bs, 1, layer.num_q_heads, layer.head_q_dim)
+            key = key.view(bs, 1, layer.num_k_heads, layer.head_k_dim)
+            value = value.view(bs, 1, layer.num_v_heads, layer.head_v_dim)
+            # a, b: [B, HV] → [B, 1, HV]
+            a_fi = a.unsqueeze(1)
+            b_fi = b.unsqueeze(1)
+            # K-contiguous pool: .transpose(-2,-1) gives standard C-contiguous
+            # [pool_size, HV, V, K] view expected by gated_delta_rule_mtp.
+            core_attn_out, _ = self._flashinfer_mtp(
+                q=query,
+                k=key,
+                v=value,
+                initial_state=ssm_states.transpose(-2, -1),
+                initial_state_indices=cache_indices.to(torch.int32),
+                A_log=layer.A_log.detach().float(),
+                a=a_fi,
+                dt_bias=layer.dt_bias.detach(),
+                b=b_fi,
+                disable_state_update=False,
+                use_qk_l2norm=True,
+            )
+        else:
+            # Reshape from [bs, h*d] to [1, bs, h, d]
+            query = query.view(1, bs, layer.num_q_heads, layer.head_q_dim)
+            key = key.view(1, bs, layer.num_k_heads, layer.head_k_dim)
+            value = value.view(1, bs, layer.num_v_heads, layer.head_v_dim)
+
+            core_attn_out = self._kernel_func(
+                A_log=layer.A_log,
+                dt_bias=layer.dt_bias,
+                q=query,
+                k=key,
+                v=value,
+                a=a,
+                b=b,
+                initial_state_source=ssm_states,
+                initial_state_indices=cache_indices,
+                cu_seqlens=query_start_loc,
+                use_qk_l2norm_in_kernel=True,
+                softplus_beta=1.0,
+                softplus_threshold=20.0,
+            )
+
+        self._track_mamba_state_decode(
+            forward_batch, conv_states, ssm_states, cache_indices
+        )
+
+        return core_attn_out
+
+    def forward_extend(
+        self,
+        layer: RadixLinearAttention,
+        forward_batch: ForwardBatch,
+        mixed_qkv: torch.Tensor,
+        a: torch.Tensor,
+        b: torch.Tensor,
+        **kwargs,  # Unused, for compatibility with HybridLinearAttnBackend
+    ):
+        seq_len = mixed_qkv.shape[0]
+
+        is_target_verify = forward_batch.forward_mode.is_target_verify()
+        forward_metadata = self.forward_metadata
+
+        query_start_loc = forward_metadata.query_start_loc
+        cache_indices = forward_metadata.mamba_cache_indices
+        retrieve_next_token = forward_metadata.retrieve_next_token
+        retrieve_next_sibling = forward_metadata.retrieve_next_sibling
+        retrieve_parent_token = forward_metadata.retrieve_parent_token
+
+        mamba_cache_params = self.req_to_token_pool.mamba2_layer_cache(layer.layer_id)
+        conv_states = mamba_cache_params.conv[0]
+        ssm_states = mamba_cache_params.temporal
+        if is_target_verify:
+            assert isinstance(mamba_cache_params, MambaPool.SpeculativeState)
+            intermediate_state_cache = mamba_cache_params.intermediate_ssm
+            intermediate_conv_window_cache = (
+                mamba_cache_params.intermediate_conv_window[0]
+            )
+            has_initial_states = torch.ones(
+                seq_len // forward_batch.spec_info.draft_token_num,
+                dtype=torch.bool,
+                device=forward_batch.input_ids.device,
+            )
+            intermediate_state_indices = torch.arange(
+                cache_indices.shape[0], dtype=torch.int32, device=cache_indices.device
+            )
+        else:
+            has_initial_states = forward_batch.extend_prefix_lens > 0
+
+        if is_target_verify:
+            batch_size = seq_len // forward_batch.spec_info.draft_token_num
+            draft_token_num = forward_batch.spec_info.draft_token_num
+            mixed_qkv_reshaped = mixed_qkv.view(
+                batch_size, draft_token_num, -1
+            ).transpose(1, 2)
+            mixed_qkv_processed = causal_conv1d_update(
+                mixed_qkv_reshaped,
+                conv_states,
+                layer.conv_weights,
+                layer.bias,
+                layer.activation,
+                conv_state_indices=cache_indices[:batch_size],
+                intermediate_conv_window=intermediate_conv_window_cache,
+                intermediate_state_indices=intermediate_state_indices[:batch_size],
+                retrieve_next_token=retrieve_next_token,
+                retrieve_next_sibling=retrieve_next_sibling,
+                retrieve_parent_token=retrieve_parent_token,
+            )
+            mixed_qkv = mixed_qkv_processed.transpose(1, 2).view(seq_len, -1)
+        else:
+            mixed_qkv = mixed_qkv.transpose(0, 1)
+            if (
+                forward_batch.mamba_track_mask is not None
+                and forward_batch.mamba_track_mask.any()
+            ):
+                conv_dst = forward_batch.mamba_track_indices
+                # Gather all slices at once: [:, track_conv_indices] -> [d, num_masked, slice_len]
+                # track_conv_indices is already filtered and clamped in _init_track_conv_indices
+                mixed_qkv_to_track = mixed_qkv[
+                    :, forward_metadata.track_conv_indices
+                ].transpose(0, 1)
+                # Apply mask and assign to destinations
+                mask_indices = forward_batch.mamba_track_mask.nonzero(as_tuple=True)[0]
+                conv_states[conv_dst[mask_indices]] = mixed_qkv_to_track
+
+            mixed_qkv = causal_conv1d_fn(
+                mixed_qkv,
+                layer.conv_weights,
+                layer.bias,
+                activation=layer.activation,
+                conv_states=conv_states,
+                has_initial_state=has_initial_states,
+                cache_indices=cache_indices,
+                query_start_loc=query_start_loc,
+                seq_lens_cpu=forward_batch.extend_seq_lens_cpu,
+            ).transpose(0, 1)[:seq_len]
+
+        query, key, value = torch.split(
+            mixed_qkv,
+            [layer.q_dim, layer.k_dim, layer.v_dim],
+            dim=-1,
+        )
+
+        actual_seq_len = query.shape[0]
+
+        if is_target_verify and self._gdn_backend == "flashinfer":
+            # FlashInfer MTP verify: reshape to [N, T, H, D] and call gated_delta_rule_mtp
+            draft_token_num = forward_batch.spec_info.draft_token_num
+            n_seqs = actual_seq_len // draft_token_num
+            query = query.view(n_seqs, draft_token_num, layer.num_q_heads, layer.head_q_dim)
+            key = key.view(n_seqs, draft_token_num, layer.num_k_heads, layer.head_k_dim)
+            value = value.view(n_seqs, draft_token_num, layer.num_v_heads, layer.head_v_dim)
+            # a, b: [N*T, HV] → [N, T, HV]
+            a_fi = a.view(n_seqs, draft_token_num, -1)
+            b_fi = b.view(n_seqs, draft_token_num, -1)
+            # K-contiguous pool: .transpose(-2,-1) gives standard C-contiguous
+            # VK views expected by gated_delta_rule_mtp (PRETRANSPOSE convention).
+            core_attn_out, _ = self._flashinfer_mtp(
+                q=query,
+                k=key,
+                v=value,
+                initial_state=ssm_states.transpose(-2, -1),
+                initial_state_indices=cache_indices[:n_seqs].to(torch.int32),
+                A_log=layer.A_log.detach().float(),
+                a=a_fi,
+                dt_bias=layer.dt_bias.detach(),
+                b=b_fi,
+                intermediate_states_buffer=intermediate_state_cache.transpose(-2, -1),
+                disable_state_update=True,
+                use_qk_l2norm=True,
+            )
+        else:
+            query = query.view(1, actual_seq_len, layer.num_q_heads, layer.head_q_dim)
+            key = key.view(1, actual_seq_len, layer.num_k_heads, layer.head_k_dim)
+            value = value.view(1, actual_seq_len, layer.num_v_heads, layer.head_v_dim)
+
+            g, beta = fused_gdn_gating(layer.A_log, a, b, layer.dt_bias)
+
+            if is_target_verify:
+                core_attn_out = fused_recurrent_gated_delta_rule_update(
+                    q=query,
+                    k=key,
+                    v=value,
+                    g=g,
+                    beta=beta,
+                    initial_state_source=ssm_states,
+                    initial_state_indices=cache_indices,
+                    cu_seqlens=query_start_loc,
+                    use_qk_l2norm_in_kernel=True,
+                    disable_state_update=True,
+                    intermediate_states_buffer=intermediate_state_cache,
+                    intermediate_state_indices=intermediate_state_indices,
+                    cache_steps=forward_batch.spec_info.draft_token_num,
+                    retrieve_parent_token=retrieve_parent_token,
+                )
+            else:
+                # CUDA (non-flashinfer): fused in-place pool update via initial_state_indices.
+                # FlashInfer/NPU/CPU: gather → FLA kernel (in-place) → scatter back.
+                use_gather_scatter = (
+                    self._gdn_backend == "flashinfer" or is_npu() or is_cpu()
+                )
+                if use_gather_scatter:
+                    # The flashinfer pool is K-contiguous; advanced indexing
+                    # preserves that layout, so .contiguous() is needed to get
+                    # a V-contiguous copy whose storage the FLA kernel can
+                    # update in-place (the @input_guard decorator would
+                    # otherwise make its own anonymous copy).
+                    recurrent_state = ssm_states[cache_indices].contiguous()
+                    n_seqs_extend = recurrent_state.shape[0]
+                    seq_indices = torch.arange(
+                        n_seqs_extend,
+                        device=recurrent_state.device,
+                        dtype=cache_indices.dtype,
+                    )
+                    recurrent_state_indices_args = {"initial_state_indices": seq_indices}
+                else:
+                    recurrent_state = ssm_states
+                    recurrent_state_indices_args = {"initial_state_indices": cache_indices}
+                core_attn_out, _, h = chunk_gated_delta_rule(
+                    q=query,
+                    k=key,
+                    v=value,
+                    g=g,
+                    beta=beta,
+                    initial_state=recurrent_state,
+                    cu_seqlens=query_start_loc,
+                    head_first=False,
+                    use_qk_l2norm_in_kernel=True,
+                    **recurrent_state_indices_args,
+                )
+                if use_gather_scatter:
+                    # kernel updated recurrent_state in-place; scatter back to pool
+                    ssm_states[cache_indices] = recurrent_state.to(
+                        ssm_states.dtype, copy=False
+                    )
+
+                self._track_mamba_state_extend(
+                    forward_batch, h, ssm_states, forward_metadata
+                )
+
+        return core_attn_out
+
+
+>>>>>>> b868ee09e (fix: call .contiguous() on gathered state to prevent silent discard by FLA @input_guard)
 class Mamba2AttnBackend(MambaAttnBackendBase):
     """Attention backend wrapper for Mamba2Mixer kernels."""
 
