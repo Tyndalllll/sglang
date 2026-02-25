@@ -22,8 +22,8 @@ _cached_input_ids = {}
 
 class KLDivergenceMixin:
     kl_div_thres: float
-    kl_div_thres_decode: float | None
-    kl_div_thres_prefill: float | None
+    kl_div_thres_decode: float | None = None
+    kl_div_thres_prefill: float | None = None
     kl_div_max_samples: int = 32
     kl_div_prefill_max_new_tokens: int = 512
     kl_div_decode_max_new_tokens: int = 512
@@ -226,7 +226,7 @@ class KLDivergenceMixin:
             input_logprobs,
             output_logprobs,
             inspect.currentframe().f_code.co_name,
-            cls.kl_div_thres_decode or cls.kl_div_thres,
+            cls.kl_div_thres_prefill or cls.kl_div_thres,
         )
 
     @classmethod
@@ -289,5 +289,5 @@ class KLDivergenceMixin:
             input_logprobs,
             output_logprobs,
             inspect.currentframe().f_code.co_name,
-            cls.kl_div_thres_prefill or cls.kl_div_thres,
+            cls.kl_div_thres_decode or cls.kl_div_thres,
         )
