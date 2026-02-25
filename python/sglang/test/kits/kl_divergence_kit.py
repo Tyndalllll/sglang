@@ -22,6 +22,8 @@ _cached_input_ids = {}
 
 class KLDivergenceMixin:
     kl_div_thres: float
+    kl_div_thres_decode: float | None
+    kl_div_thres_prefill: float | None
     kl_div_max_samples: int = 32
     kl_div_prefill_max_new_tokens: int = 512
     kl_div_decode_max_new_tokens: int = 512
@@ -102,7 +104,13 @@ class KLDivergenceMixin:
         return input_ids
 
     @classmethod
-    def compare_kl_divergence(cls, input_logprobs, output_logprobs, test_name):
+    def compare_kl_divergence(
+        cls,
+        input_logprobs,
+        output_logprobs,
+        test_name,
+        threshold,
+    ):
         """Compare the KL divergence between input and output log probabilities."""
         kl_divs = []
         for input_logprob, output_logprob in zip(input_logprobs, output_logprobs):
@@ -115,9 +123,9 @@ class KLDivergenceMixin:
         print(f"kl_divs={kl_divs}")
         avg_kl_div = sum(kl_divs) / len(kl_divs)
         print(f"avg_kl_div={avg_kl_div}")
-        print(f"ACC_THRESHOLDS={cls.kl_div_thres}")
-        assert avg_kl_div < cls.kl_div_thres, (
-            f"avg_kl_div={avg_kl_div} > threshold={cls.kl_div_thres} "
+        print(f"ACC_THRESHOLDS={threshold}")
+        assert avg_kl_div < threshold, (
+            f"avg_kl_div={avg_kl_div} > threshold={threshold} "
             f"for {cls.model} {test_name}"
         )
 
@@ -170,38 +178,6 @@ class KLDivergenceMixin:
         return [x[0] for x in result["meta_info"]["output_token_logprobs"]]
 
     @classmethod
-    def _test_input_output_logprobs_match_helper(
-        cls, max_samples=None, max_new_tokens=16000
-    ):
-        num_samples = DEFAULT_NUM_SAMPLES
-        if max_samples is not None and max_samples > num_samples:
-            num_samples = max_samples
-        input_ids = cls.get_input_ids(tokenizer_path=cls.model, num_samples=num_samples)
-        if max_samples is not None:
-            input_ids = input_ids[:max_samples]
-        print(f"Running test_input_output_logprobs_match with {len(input_ids)} prompts")
-
-        print("Flush Cache and Running generation to get output logprobs ...")
-        cls.flush_cache()
-        results = cls._generate(input_ids, max_new_tokens, return_logprob=True)
-        assert len(results) == len(input_ids)
-
-        new_input_ids = []
-        output_logprobs = []
-        for i, result in enumerate(results):
-            new_input_ids.append(input_ids[i] + result["output_ids"])
-            output_logprobs.append(cls._extract_output_logprobs(result))
-
-        print("Running prefill to get input logprobs ...")
-        input_logprobs = cls._get_input_logprobs(new_input_ids, output_logprobs)
-
-        cls.compare_kl_divergence(
-            input_logprobs,
-            output_logprobs,
-            inspect.currentframe().f_code.co_name,
-        )
-
-    @classmethod
     def test_input_output_logprobs_match_prefill_cache_hit(cls):
         server_info = requests.get(cls.base_url + "/get_server_info").json()
         if server_info["disable_radix_cache"]:
@@ -250,6 +226,7 @@ class KLDivergenceMixin:
             input_logprobs,
             output_logprobs,
             inspect.currentframe().f_code.co_name,
+            cls.kl_div_thres_decode or cls.kl_div_thres,
         )
 
     @classmethod
@@ -312,4 +289,5 @@ class KLDivergenceMixin:
             input_logprobs,
             output_logprobs,
             inspect.currentframe().f_code.co_name,
+            cls.kl_div_thres_prefill or cls.kl_div_thres,
         )
