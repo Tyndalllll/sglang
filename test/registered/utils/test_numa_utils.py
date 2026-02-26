@@ -37,11 +37,12 @@ class TestIsNumaAvailable(unittest.TestCase):
 
         self.assertFalse(is_numa_available(0))
 
+    @patch("sglang.srt.utils.numa_utils._can_set_mempolicy", return_value=True)
     @patch("sglang.srt.utils.numa_utils._is_cuda", True)
     @patch("os.path.isdir", return_value=True)
     @patch("sglang.srt.utils.numa_utils.psutil")
     def test_returns_true_on_numa_system_with_full_affinity(
-        self, mock_psutil, _mock_isdir
+        self, mock_psutil, _mock_isdir, _mock_mempolicy
     ):
         all_cpus = list(range(128))
         mock_process = MagicMock()
@@ -51,10 +52,28 @@ class TestIsNumaAvailable(unittest.TestCase):
 
         self.assertTrue(is_numa_available(0))
 
+    @patch("sglang.srt.utils.numa_utils._can_set_mempolicy", return_value=False)
     @patch("sglang.srt.utils.numa_utils._is_cuda", True)
     @patch("os.path.isdir", return_value=True)
     @patch("sglang.srt.utils.numa_utils.psutil")
-    def test_isdir_called_with_node1_path(self, mock_psutil, mock_isdir):
+    def test_returns_false_when_mempolicy_not_permitted(
+        self, mock_psutil, _mock_isdir, _mock_mempolicy
+    ):
+        all_cpus = list(range(128))
+        mock_process = MagicMock()
+        mock_process.cpu_affinity.return_value = all_cpus
+        mock_psutil.Process.return_value = mock_process
+        mock_psutil.cpu_count.return_value = 128
+
+        self.assertFalse(is_numa_available(0))
+
+    @patch("sglang.srt.utils.numa_utils._can_set_mempolicy", return_value=True)
+    @patch("sglang.srt.utils.numa_utils._is_cuda", True)
+    @patch("os.path.isdir", return_value=True)
+    @patch("sglang.srt.utils.numa_utils.psutil")
+    def test_isdir_called_with_node1_path(
+        self, mock_psutil, mock_isdir, _mock_mempolicy
+    ):
         all_cpus = list(range(8))
         mock_process = MagicMock()
         mock_process.cpu_affinity.return_value = all_cpus
