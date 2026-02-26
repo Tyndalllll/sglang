@@ -969,3 +969,50 @@ def set_time_batch(reqs: List[Any], set_func: str):
     for req in reqs:
         method = getattr(req.time_stats, set_func)
         method(ts)
+
+
+def trace_kv_cache_eviction_batch(
+    reqs: Optional[List[Any]],
+    num_tokens_requested: int,
+    num_tokens_evicted: int,
+    duration_ms: float,
+):
+    """Trace KV cache eviction event for a batch of requests."""
+    if reqs is None or len(reqs) == 0:
+        return
+    if not get_global_tracing_enabled():
+        return
+
+    attrs = {
+        "num_tokens_requested": num_tokens_requested,
+        "num_tokens_evicted": num_tokens_evicted,
+        "duration_ms": round(duration_ms, 2),
+    }
+
+    for req in reqs:
+        if req.time_stats.trace_ctx.tracing_enable:
+            req.time_stats.trace_ctx.trace_event(
+                "kv_cache_eviction",
+                level=1,
+                attrs=attrs,
+            )
+
+
+def trace_kv_cache_load_back(
+    req: Any,
+    host_hit_length: int,
+    duration_ms: float,
+):
+    """Trace KV cache load-back event for a single request."""
+    if not get_global_tracing_enabled():
+        return
+
+    if req.time_stats.trace_ctx.tracing_enable:
+        req.time_stats.trace_ctx.trace_event(
+            "kv_cache_load_back",
+            level=1,
+            attrs={
+                "host_hit_length": host_hit_length,
+                "duration_ms": round(duration_ms, 2),
+            },
+        )

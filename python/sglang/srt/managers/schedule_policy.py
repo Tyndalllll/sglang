@@ -25,6 +25,7 @@ logger = logging.getLogger(__name__)
 
 import os
 import random
+import time
 from collections import Counter, defaultdict
 from contextlib import contextmanager
 from enum import Enum, auto
@@ -759,9 +760,13 @@ class PrefillAdder:
                 return AddReqResult.NO_TOKEN
 
             if req.host_hit_length > 0:
+                load_back_start = time.perf_counter()
                 new_indices, req.last_node = self.tree_cache.init_load_back(
                     req.last_host_node, req.host_hit_length
                 )
+                load_back_duration_ms = (time.perf_counter() - load_back_start) * 1000
+                from sglang.srt.observability.req_time_stats import trace_kv_cache_load_back
+                trace_kv_cache_load_back(req, req.host_hit_length, load_back_duration_ms)
                 req.prefix_indices = torch.cat([req.prefix_indices, new_indices])
                 req.set_extend_input_len(len(req.fill_ids) - len(req.prefix_indices))
                 prefix_len = len(req.prefix_indices)
