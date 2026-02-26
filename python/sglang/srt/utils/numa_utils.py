@@ -14,7 +14,7 @@ import psutil
 
 from sglang.srt.environ import envs
 from sglang.srt.server_args import ServerArgs
-from sglang.srt.utils import is_cuda
+from sglang.srt.utils import get_libnuma, is_cuda
 
 _is_cuda = is_cuda()
 
@@ -80,6 +80,21 @@ def get_numa_node_if_available(server_args: ServerArgs, gpu_id: int) -> Optional
     return None
 
 
+def _can_set_mempolicy() -> bool:
+    """Check if the process has permission to use NUMA memory policy syscalls."""
+    try:
+        libnuma = get_libnuma()
+        if libnuma is None or libnuma.numa_available() < 0:
+            return False
+        mode = ctypes.c_int()
+        ret = libnuma.get_mempolicy(
+            ctypes.byref(mode), None, ctypes.c_ulong(0), None, ctypes.c_ulong(0)
+        )
+        return ret == 0
+    except Exception:
+        return False
+
+
 def is_numa_available(device_id: int) -> bool:
     """
     Check if NUMA is available and not already configured externally.
@@ -99,6 +114,10 @@ def is_numa_available(device_id: int) -> bool:
     constrained_affinity = cpu_affinity != all_cpus
     if constrained_affinity:
         return False
+
+    if not _can_set_mempolicy():
+        return False
+
     return True
 
 
