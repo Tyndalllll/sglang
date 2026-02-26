@@ -113,9 +113,15 @@ def is_numa_available(device_id: int) -> bool:
     all_cpus = list(range(psutil.cpu_count()))
     constrained_affinity = cpu_affinity != all_cpus
     if constrained_affinity:
+        logger.warning(
+            "NUMA affinity is already constrained for process, skipping NUMA node configuration for GPU. Remove your constraints to allow automatic configuration."
+        )
         return False
 
     if not _can_set_mempolicy():
+        logger.warning(
+            "User lacks permission to set NUMA affinity, skipping NUMA node configuration for GPU. If using docker, try adding --cap-add SYS_NICE to your docker run command."
+        )
         return False
 
     return True
@@ -133,7 +139,7 @@ def get_numa_node_for_gpu(device_id: int):
     try:
         import pynvml
     except ModuleNotFoundError:
-        logger.warning("pynvml not installed, skipping NUMA node detection for GPU")
+        logger.warning("pynvml not installed, skipping NUMA node configuration for GPU")
         return []
 
     try:
@@ -160,7 +166,7 @@ def get_numa_node_for_gpu(device_id: int):
         return numa_nodes
     except pynvml.NVMLError as e:
         logger.warning(
-            "NVML error querying memory affinity for GPU %d: %s", device_id, e
+            f"NVML error querying memory affinity for GPU {device_id}: {e}, skipping NUMA node configuration for GPU"
         )
         return []
     finally:
