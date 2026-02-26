@@ -3128,7 +3128,7 @@ def run_scheduler_process(
             server_args.pp_size, server_args.tp_size, server_args.nnodes, gpu_id
         )
     numa_node = get_numa_node_if_available(server_args, gpu_id)
-    if numa_node is not None and envs.SGLANG_NUMA_BIND_V2.get():
+    if numa_node is not None and not envs.SGLANG_NUMA_BIND_V2.get():
         numa_bind_to_node(numa_node)
 
     # Set up tracing

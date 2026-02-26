@@ -1,4 +1,5 @@
 import ctypes
+import glob
 import logging
 import math
 import multiprocessing
@@ -13,7 +14,9 @@ import psutil
 
 from sglang.srt.environ import envs
 from sglang.srt.server_args import ServerArgs
-from sglang.srt.utils import get_numa_node_count, is_cuda
+from sglang.srt.utils import is_cuda
+
+_is_cuda = is_cuda()
 
 logger = logging.getLogger(__name__)
 
@@ -81,7 +84,7 @@ def is_numa_available(device_id: int) -> bool:
     """
     Check if NUMA is available and not already configured externally.
     """
-    if not is_cuda():
+    if not _is_cuda:
         return False
 
     # Check if this is a numa system.
@@ -108,14 +111,17 @@ def get_numa_node_for_gpu(device_id: int):
     Returns:
         List of NUMA node IDs that have affinity with the device.
     """
-    numa_nodes = []
     try:
         import pynvml
+    except ModuleNotFoundError:
+        logger.warning("pynvml not installed, skipping NUMA node detection for GPU")
+        return []
 
+    try:
         pynvml.nvmlInit()
 
         handle = pynvml.nvmlDeviceGetHandleByIndex(device_id)
-        numa_node_count = get_numa_node_count()
+        numa_node_count = len(glob.glob("/sys/devices/system/node/node[0-9]*"))
 
         c_ulong_bits = ctypes.sizeof(ctypes.c_ulong) * 8
         node_set_size = max(1, math.ceil(numa_node_count / c_ulong_bits))
@@ -132,9 +138,14 @@ def get_numa_node_for_gpu(device_id: int):
             mask_bit_index = node_id % c_ulong_bits
             if node_set[mask_array_index] & (1 << mask_bit_index):
                 numa_nodes.append(node_id)
+        return numa_nodes
+    except pynvml.NVMLError as e:
+        logger.warning(
+            "NVML error querying memory affinity for GPU %d: %s", device_id, e
+        )
+        return []
     finally:
         try:
             pynvml.nvmlShutdown()
-        except:
+        except Exception:
             pass  # Ignore shutdown errors
-    return numa_nodes
