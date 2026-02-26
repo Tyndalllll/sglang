@@ -1,23 +1,27 @@
+import ctypes
 import logging
+import math
 import multiprocessing
 import os
 import random
 import time
 from contextlib import contextmanager
 from pathlib import Path
+from typing import Optional
+
+import psutil
 
 from sglang.srt.environ import envs
 from sglang.srt.server_args import ServerArgs
+from sglang.srt.utils import get_numa_node_count, is_cuda
 
 logger = logging.getLogger(__name__)
 
 
 @contextmanager
 def configure_subprocess(server_args: ServerArgs, gpu_id: int):
-    if (
-        numa_nodes := server_args.numa_node
-    ) is not None and envs.SGLANG_NUMA_BIND_V2.get():
-        numa_node = numa_nodes[gpu_id]
+    numa_node = get_numa_node_if_available(server_args, gpu_id)
+    if numa_node is not None and envs.SGLANG_NUMA_BIND_V2.get():
         numactl_args = f"--cpunodebind={numa_node} --membind={numa_node}"
         executable, debug_str = _create_numactl_executable(numactl_args=numactl_args)
         with _mp_set_executable(executable=executable, debug_str=debug_str):
@@ -54,3 +58,83 @@ def _mp_set_executable(executable: str, debug_str: str):
         ), f"{multiprocessing.spawn.get_executable()=}"
         multiprocessing.spawn.set_executable(old_executable)
         logger.info(f"mp.set_executable revert to {old_executable}")
+
+
+def get_numa_node_if_available(server_args: ServerArgs, gpu_id: int) -> Optional[int]:
+    if server_args.numa_node is not None:
+        return server_args.numa_node[gpu_id]
+    if is_numa_available(gpu_id):
+        queried_numa_node = get_numa_node_for_gpu(gpu_id)
+        if len(queried_numa_node) == 0:
+            return None
+        if len(queried_numa_node) > 1:
+            # get_numa_node_for_gpu could return multiple nodes, we use the first one for now.
+            # I don't think there any hardware configs that would have more than one.
+            logger.warning(
+                f"Multiple NUMA nodes found for GPU {gpu_id}: {queried_numa_node}. Using the first one."
+            )
+        return queried_numa_node[0]
+    return None
+
+
+def is_numa_available(device_id: int) -> bool:
+    """
+    Check if NUMA is available and not already configured externally.
+    """
+    if not is_cuda():
+        return False
+
+    # Check if this is a numa system.
+    if not os.path.isdir("/sys/devices/system/node/node1"):
+        return False
+
+    # Check if affinity is already constrained
+    pid = os.getpid()
+    process = psutil.Process(pid)
+    cpu_affinity = process.cpu_affinity()
+    all_cpus = list(range(psutil.cpu_count()))
+    constrained_affinity = cpu_affinity != all_cpus
+    if constrained_affinity:
+        return False
+    return True
+
+
+def get_numa_node_for_gpu(device_id: int):
+    """
+    Get the NUMA node affinity list for a GPU device.
+
+    Args:
+        device_id: GPU device index.
+    Returns:
+        List of NUMA node IDs that have affinity with the device.
+    """
+    numa_nodes = []
+    try:
+        import pynvml
+
+        pynvml.nvmlInit()
+
+        handle = pynvml.nvmlDeviceGetHandleByIndex(device_id)
+        numa_node_count = get_numa_node_count()
+
+        c_ulong_bits = ctypes.sizeof(ctypes.c_ulong) * 8
+        node_set_size = max(1, math.ceil(numa_node_count / c_ulong_bits))
+        node_set = pynvml.nvmlDeviceGetMemoryAffinity(
+            handle,
+            node_set_size,
+            pynvml.NVML_AFFINITY_SCOPE_NODE,
+        )
+
+        # Decode the bitmask into a list of NUMA node IDs
+        numa_nodes = []
+        for node_id in range(numa_node_count):
+            mask_array_index = node_id // c_ulong_bits
+            mask_bit_index = node_id % c_ulong_bits
+            if node_set[mask_array_index] & (1 << mask_bit_index):
+                numa_nodes.append(node_id)
+    finally:
+        try:
+            pynvml.nvmlShutdown()
+        except:
+            pass  # Ignore shutdown errors
+    return numa_nodes
