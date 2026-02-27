@@ -2108,15 +2108,6 @@ class ServerArgs:
                 )
 
     def _handle_linear_attn_backend(self):
-        # Backward compat: env var SGLANG_USE_CUTEDSL_GDN_DECODE=1 upgrades the
-        # default "triton" decode selection to "cutedsl".
-        if (
-            self.linear_attn_backend == "triton"
-            and self.linear_attn_decode_backend is None
-            and envs.SGLANG_USE_CUTEDSL_GDN_DECODE.get()
-        ):
-            self.linear_attn_decode_backend = "cutedsl"
-
         # --linear-attn-backend flashinfer is not supported: FlashInfer only
         # has a decode kernel. Use --linear-attn-decode-backend flashinfer instead.
         if self.linear_attn_backend == "flashinfer":
