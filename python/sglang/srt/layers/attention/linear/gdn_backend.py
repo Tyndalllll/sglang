@@ -372,43 +372,40 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 cache_steps=forward_batch.spec_info.draft_token_num,
                 retrieve_parent_token=retrieve_parent_token,
             )
-        elif self._use_flashinfer_pool and not (is_npu() or is_cpu()):
-            # K-contiguous pool: FLA triton prefill does not support K-contiguous
-            # initial_state via initial_state_indices. Gather a dense C-contiguous
-            # copy, run the kernel with sequential indices, then scatter back.
+        else:
+            # K-contiguous pool (flashinfer decode): FLA triton prefill does not
+            # support K-contiguous initial_state via initial_state_indices.
+            # Gather a dense C-contiguous copy and use sequential indices instead.
             # .contiguous() is called immediately after gather so the Python variable
             # and the kernel's in-place write target share the same storage.
-            ssm_states_dense = ssm_states[cache_indices].contiguous()
-            seq_indices = torch.arange(
-                cache_indices.shape[0], dtype=torch.int32, device=cache_indices.device
+            use_gather_scatter = self._use_flashinfer_pool and not (
+                is_npu() or is_cpu()
             )
-            core_attn_out, _, h = self.kernel_dispatcher.extend(
-                q=query,
-                k=key,
-                v=value,
-                g=g,
-                beta=beta,
-                ssm_states=ssm_states_dense,
-                cache_indices=seq_indices,
-                query_start_loc=query_start_loc,
-            )
-            ssm_states[cache_indices] = ssm_states_dense
+            if use_gather_scatter:
+                extend_states = ssm_states[cache_indices].contiguous()
+                extend_indices = torch.arange(
+                    cache_indices.shape[0],
+                    dtype=torch.int32,
+                    device=cache_indices.device,
+                )
+            else:
+                extend_states = ssm_states
+                extend_indices = cache_indices
 
-            self._track_mamba_state_extend(
-                forward_batch, h, ssm_states, forward_metadata
-            )
-        else:
             core_attn_out, last_recurrent_state, h = self.kernel_dispatcher.extend(
                 q=query,
                 k=key,
                 v=value,
                 g=g,
                 beta=beta,
-                ssm_states=ssm_states,
-                cache_indices=cache_indices,
+                ssm_states=extend_states,
+                cache_indices=extend_indices,
                 query_start_loc=query_start_loc,
             )
-            if is_npu() or is_cpu():
+
+            if use_gather_scatter:
+                ssm_states[cache_indices] = extend_states
+            elif is_npu() or is_cpu():
                 last_recurrent_state = last_recurrent_state.to(
                     ssm_states.dtype, copy=False
                 )
