@@ -373,24 +373,11 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 retrieve_parent_token=retrieve_parent_token,
             )
         else:
-            # K-contiguous pool (flashinfer decode): FLA triton prefill does not
-            # support K-contiguous initial_state via initial_state_indices.
-            # Gather a dense C-contiguous copy and use sequential indices instead.
-            # .contiguous() is called immediately after gather so the Python variable
-            # and the kernel's in-place write target share the same storage.
-            use_gather_scatter = self._use_flashinfer_pool and not (
+            # K-contiguous pool (flashinfer decode): pass the pool directly using
+            # IS_PRETRANSPOSED strides in the Triton kernel — no gather/scatter needed.
+            use_pretransposed = self._use_flashinfer_pool and not (
                 is_npu() or is_cpu()
             )
-            if use_gather_scatter:
-                extend_states = ssm_states[cache_indices].contiguous()
-                extend_indices = torch.arange(
-                    cache_indices.shape[0],
-                    dtype=torch.int32,
-                    device=cache_indices.device,
-                )
-            else:
-                extend_states = ssm_states
-                extend_indices = cache_indices
 
             core_attn_out, last_recurrent_state, h = self.kernel_dispatcher.extend(
                 q=query,
@@ -398,14 +385,13 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 v=value,
                 g=g,
                 beta=beta,
-                ssm_states=extend_states,
-                cache_indices=extend_indices,
+                ssm_states=ssm_states,
+                cache_indices=cache_indices,
                 query_start_loc=query_start_loc,
+                is_ssm_pretransposed=use_pretransposed,
             )
 
-            if use_gather_scatter:
-                ssm_states[cache_indices] = extend_states
-            elif is_npu() or is_cpu():
+            if is_npu() or is_cpu():
                 last_recurrent_state = last_recurrent_state.to(
                     ssm_states.dtype, copy=False
                 )
