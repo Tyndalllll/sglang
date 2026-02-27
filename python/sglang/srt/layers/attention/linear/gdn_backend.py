@@ -68,6 +68,14 @@ class GDNKernelDispatcher:
             )
 
             self.decode_kernel = CuteDSLGDNKernel()
+        elif decode_backend.is_flashinfer():
+            if not is_cuda():
+                raise ValueError("FlashInfer GDN backend requires CUDA")
+            from sglang.srt.layers.attention.linear.kernels.gdn_flashinfer import (
+                FlashInferGDNKernel,
+            )
+
+            self.decode_kernel = FlashInferGDNKernel()
         else:
             raise ValueError(f"Unsupported GDN decode backend: {decode_backend}")
 
@@ -76,6 +84,11 @@ class GDNKernelDispatcher:
         elif prefill_backend.is_cutedsl():
             raise ValueError(
                 "CuTe DSL backend only supports decode, not prefill. "
+                "Use --linear-attn-prefill-backend triton instead."
+            )
+        elif prefill_backend.is_flashinfer():
+            raise ValueError(
+                "FlashInfer GDN backend does not support prefill. "
                 "Use --linear-attn-prefill-backend triton instead."
             )
         else:

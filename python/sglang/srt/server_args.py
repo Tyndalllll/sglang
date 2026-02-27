@@ -746,7 +746,7 @@ class ServerArgs:
         self._handle_sampling_backend()
         self._handle_attention_backend_compatibility()
         self._handle_mamba_backend()
-        self._handle_gdn_backend()
+        self._handle_linear_attn_backend()
         self._handle_kv4_compatibility()
         self._handle_page_size()
         self._handle_amd_specifics()
@@ -2107,17 +2107,31 @@ class ServerArgs:
                     "FlashInfer mamba module not available, please check flashinfer installation."
                 )
 
-    def _handle_gdn_backend(self):
-        # Backward compat: env var SGLANG_USE_CUTEDSL_GDN_DECODE=1 overrides the
-        # default "triton" selection with "cutedsl".
-        if self.gdn_backend == "triton" and envs.SGLANG_USE_CUTEDSL_GDN_DECODE.get():
-            self.gdn_backend = "cutedsl"
+    def _handle_linear_attn_backend(self):
+        # Backward compat: env var SGLANG_USE_CUTEDSL_GDN_DECODE=1 upgrades the
+        # default "triton" decode selection to "cutedsl".
+        if (
+            self.linear_attn_backend == "triton"
+            and self.linear_attn_decode_backend is None
+            and envs.SGLANG_USE_CUTEDSL_GDN_DECODE.get()
+        ):
+            self.linear_attn_decode_backend = "cutedsl"
 
-        # The flashinfer GDN decode path (gated_delta_rule_decode_pretranspose)
-        # uses a bf16 state kernel; non-bf16 pools are not supported.
-        if self.gdn_backend == "flashinfer" and self.mamba_ssm_dtype != "bfloat16":
+        # --linear-attn-backend flashinfer is not supported: FlashInfer only
+        # has a decode kernel. Use --linear-attn-decode-backend flashinfer instead.
+        if self.linear_attn_backend == "flashinfer":
             raise ValueError(
-                f"--gdn-backend flashinfer requires --mamba-ssm-dtype bfloat16, "
+                "--linear-attn-backend flashinfer is not supported. "
+                "FlashInfer only provides a decode kernel. "
+                "Use --linear-attn-decode-backend flashinfer instead."
+            )
+
+        # The FlashInfer GDN decode path uses a bf16 state kernel.
+        decode = self.linear_attn_decode_backend or self.linear_attn_backend
+        if decode == "flashinfer" and self.mamba_ssm_dtype != "bfloat16":
+            raise ValueError(
+                "--linear-attn-decode-backend flashinfer requires "
+                "--mamba-ssm-dtype bfloat16, "
                 f"got {self.mamba_ssm_dtype!r}"
             )
 
