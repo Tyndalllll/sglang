@@ -198,6 +198,10 @@ class GDNAttnBackend(MambaAttnBackendBase):
         decode_backend = get_linear_attn_decode_backend()
         prefill_backend = get_linear_attn_prefill_backend()
         self.kernel_dispatcher = GDNKernelDispatcher(decode_backend, prefill_backend)
+        # K-contiguous pool is used when FlashInfer decode is selected.
+        # FLA triton prefill kernel does not support K-contiguous initial_state
+        # via initial_state_indices; explicit gather/scatter is required.
+        self._use_flashinfer_pool = decode_backend.is_flashinfer()
 
     def forward_decode(
         self,
@@ -367,6 +371,31 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 intermediate_state_indices=intermediate_state_indices,
                 cache_steps=forward_batch.spec_info.draft_token_num,
                 retrieve_parent_token=retrieve_parent_token,
+            )
+        elif self._use_flashinfer_pool and not (is_npu() or is_cpu()):
+            # K-contiguous pool: FLA triton prefill does not support K-contiguous
+            # initial_state via initial_state_indices. Gather a dense C-contiguous
+            # copy, run the kernel with sequential indices, then scatter back.
+            # .contiguous() is called immediately after gather so the Python variable
+            # and the kernel's in-place write target share the same storage.
+            ssm_states_dense = ssm_states[cache_indices].contiguous()
+            seq_indices = torch.arange(
+                cache_indices.shape[0], dtype=torch.int32, device=cache_indices.device
+            )
+            core_attn_out, _, h = self.kernel_dispatcher.extend(
+                q=query,
+                k=key,
+                v=value,
+                g=g,
+                beta=beta,
+                ssm_states=ssm_states_dense,
+                cache_indices=seq_indices,
+                query_start_loc=query_start_loc,
+            )
+            ssm_states[cache_indices] = ssm_states_dense
+
+            self._track_mamba_state_extend(
+                forward_batch, h, ssm_states, forward_metadata
             )
         else:
             core_attn_out, last_recurrent_state, h = self.kernel_dispatcher.extend(
