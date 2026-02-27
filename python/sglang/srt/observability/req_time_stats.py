@@ -583,6 +583,18 @@ class SchedulerReqTimeStats(ReqTimeStatsBase):
             ts = time.perf_counter()
         self.scheduler_recv_time = ts
 
+    def trace_kv_cache_load_back(self, host_hit_length: int, start_ts: float):
+        if self.trace_ctx.tracing_enable:
+            duration_ms = round((time.perf_counter() - start_ts) * 1000, 2)
+            self.trace_ctx.trace_event(
+                "kv_cache_load_back",
+                level=1,
+                attrs={
+                    "host_hit_length": host_hit_length,
+                    "duration_ms": duration_ms,
+                },
+            )
+
     def set_retract_time(self, ts=None):
         if ts is None:
             ts = time.perf_counter()
@@ -973,9 +985,8 @@ def set_time_batch(reqs: List[Any], set_func: str):
 
 def trace_kv_cache_eviction_batch(
     reqs: Optional[List[Any]],
-    num_tokens_requested: int,
-    num_tokens_evicted: int,
-    duration_ms: float,
+    evict_result: Any,
+    start_ts: float,
 ):
     """Trace KV cache eviction event for a batch of requests."""
     if reqs is None or len(reqs) == 0:
@@ -983,10 +994,14 @@ def trace_kv_cache_eviction_batch(
     if not get_global_tracing_enabled():
         return
 
+    total_evicted = evict_result.num_tokens_evicted + evict_result.swa_num_tokens_evicted
+    if total_evicted <= 0:
+        return
+
+    duration_ms = round((time.perf_counter() - start_ts) * 1000, 2)
     attrs = {
-        "num_tokens_requested": num_tokens_requested,
-        "num_tokens_evicted": num_tokens_evicted,
-        "duration_ms": round(duration_ms, 2),
+        "num_tokens_evicted": total_evicted,
+        "duration_ms": duration_ms,
     }
 
     for req in reqs:
@@ -996,23 +1011,3 @@ def trace_kv_cache_eviction_batch(
                 level=1,
                 attrs=attrs,
             )
-
-
-def trace_kv_cache_load_back(
-    req: Any,
-    host_hit_length: int,
-    duration_ms: float,
-):
-    """Trace KV cache load-back event for a single request."""
-    if not get_global_tracing_enabled():
-        return
-
-    if req.time_stats.trace_ctx.tracing_enable:
-        req.time_stats.trace_ctx.trace_event(
-            "kv_cache_load_back",
-            level=1,
-            attrs={
-                "host_hit_length": host_hit_length,
-                "duration_ms": round(duration_ms, 2),
-            },
-        )

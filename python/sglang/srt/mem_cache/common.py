@@ -260,15 +260,8 @@ def evict_from_tree_cache(
             evict_result = tree_cache.evict(EvictParams(num_tokens=num_tokens))
 
     if evict_result is not None:
-        total_evicted = evict_result.num_tokens_evicted + evict_result.swa_num_tokens_evicted
-        if total_evicted > 0:
-            from sglang.srt.observability.req_time_stats import trace_kv_cache_eviction_batch
-            trace_kv_cache_eviction_batch(
-                reqs,
-                num_tokens_requested=num_tokens,
-                num_tokens_evicted=total_evicted,
-                duration_ms=(time.perf_counter() - start_time) * 1000,
-            )
+        from sglang.srt.observability.req_time_stats import trace_kv_cache_eviction_batch
+        trace_kv_cache_eviction_batch(reqs, evict_result, start_ts=start_time)
 
 
 def alloc_paged_token_slots_extend(

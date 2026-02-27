@@ -764,9 +764,9 @@ class PrefillAdder:
                 new_indices, req.last_node = self.tree_cache.init_load_back(
                     req.last_host_node, req.host_hit_length
                 )
-                load_back_duration_ms = (time.perf_counter() - load_back_start) * 1000
-                from sglang.srt.observability.req_time_stats import trace_kv_cache_load_back
-                trace_kv_cache_load_back(req, req.host_hit_length, load_back_duration_ms)
+                req.time_stats.trace_kv_cache_load_back(
+                    req.host_hit_length, start_ts=load_back_start
+                )
                 req.prefix_indices = torch.cat([req.prefix_indices, new_indices])
                 req.set_extend_input_len(len(req.fill_ids) - len(req.prefix_indices))
                 prefix_len = len(req.prefix_indices)
