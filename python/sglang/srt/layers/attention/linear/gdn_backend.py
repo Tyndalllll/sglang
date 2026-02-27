@@ -199,8 +199,8 @@ class GDNAttnBackend(MambaAttnBackendBase):
         prefill_backend = get_linear_attn_prefill_backend()
         self.kernel_dispatcher = GDNKernelDispatcher(decode_backend, prefill_backend)
         # K-contiguous pool is used when FlashInfer decode is selected.
-        # FLA triton prefill kernel does not support K-contiguous initial_state
-        # via initial_state_indices; explicit gather/scatter is required.
+        # The Triton prefill kernel handles this via IS_PRETRANSPOSED strides,
+        # so no gather/scatter is needed at the prefill callsite.
         self._use_flashinfer_pool = decode_backend.is_flashinfer()
 
     def forward_decode(
