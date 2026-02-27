@@ -994,7 +994,9 @@ def trace_kv_cache_eviction_batch(
     if not get_global_tracing_enabled():
         return
 
-    total_evicted = evict_result.num_tokens_evicted + evict_result.swa_num_tokens_evicted
+    total_evicted = (
+        evict_result.num_tokens_evicted + evict_result.swa_num_tokens_evicted
+    )
     if total_evicted <= 0:
         return
 

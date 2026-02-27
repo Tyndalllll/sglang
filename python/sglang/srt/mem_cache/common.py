@@ -260,7 +260,10 @@ def evict_from_tree_cache(
             evict_result = tree_cache.evict(EvictParams(num_tokens=num_tokens))
 
     if evict_result is not None:
-        from sglang.srt.observability.req_time_stats import trace_kv_cache_eviction_batch
+        from sglang.srt.observability.req_time_stats import (
+            trace_kv_cache_eviction_batch,
+        )
+
         trace_kv_cache_eviction_batch(reqs, evict_result, start_ts=start_time)
 
 
