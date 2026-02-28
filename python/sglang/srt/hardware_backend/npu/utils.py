@@ -122,11 +122,11 @@ def npu_format_cast(
 
     if envs.SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT.get():
         return tensor
-    
+
     # Skip format cast for meta tensors (used in offloader)
     if tensor.device.type == "meta":
         return tensor
-    
+
     import torch_npu
 
     return torch_npu.npu_format_cast(tensor, acl_format.value)
