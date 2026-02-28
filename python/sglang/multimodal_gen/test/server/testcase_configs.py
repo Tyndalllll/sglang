@@ -218,6 +218,8 @@ class DiffusionSamplingParams:
     # TeaCache acceleration
     enable_teacache: bool = False
 
+    diffusers_kwargs: dict | None = None
+
 
 @dataclass(frozen=True)
 class DiffusionTestCase:
@@ -360,6 +362,34 @@ ONE_GPU_CASES_A: list[DiffusionTestCase] = [
             model_path="Qwen/Qwen-Image",
             modality="image",
             enable_cache_dit=True,
+        ),
+        T2I_sampling_params,
+    ),
+    DiffusionTestCase(
+        "qwen_image_t2i_cache_dit_config_diffusers_1gpu",
+        DiffusionServerArgs(
+            model_path="Qwen/Qwen-Image",
+            modality="image",
+            extras=[
+                "--backend",
+                "diffusers",
+                "--cache-dit-config",
+                str(Path(__file__).with_name("cache_dit_config_1gpu.yaml")),
+            ],
+        ),
+        T2I_sampling_params,
+    ),
+    DiffusionTestCase(
+        "qwen_image_t2i_cache_dit_scm_config_diffusers_1gpu",
+        DiffusionServerArgs(
+            model_path="Qwen/Qwen-Image",
+            modality="image",
+            extras=[
+                "--backend",
+                "diffusers",
+                "--cache-dit-config",
+                str(Path(__file__).with_name("cache_dit_scm_config.yaml")),
+            ],
         ),
         T2I_sampling_params,
     ),
@@ -721,6 +751,28 @@ TWO_GPU_CASES_B = [
             ring_degree=2,
         ),
         T2I_sampling_params,
+    ),
+    DiffusionTestCase(
+        "qwen_image_t2i_cache_dit_config_diffusers_2gpu",
+        DiffusionServerArgs(
+            model_path="Qwen/Qwen-Image",
+            modality="image",
+            num_gpus=2,
+            ulysses_degree=2,
+            extras=[
+                "--backend",
+                "diffusers",
+                "--cache-dit-config",
+                str(Path(__file__).with_name("cache_dit_config_2gpu.yaml")),
+                "--warmup",
+                "false",
+            ],
+        ),
+        DiffusionSamplingParams(
+            prompt="Doraemon is eating dorayaki.",
+            output_size="1024x1024",
+            diffusers_kwargs={"max_sequence_length": 512},
+        ),
     ),
     DiffusionTestCase(
         "zimage_image_t2i_2_gpus",
