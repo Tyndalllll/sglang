@@ -557,6 +557,14 @@ class ServerArgs:
     kt_num_gpu_experts: Optional[int] = None
     kt_max_deferred_experts_per_token: Optional[int] = None
 
+    # Expert weight offloading (mutually exclusive with KTransformers)
+    # Offloads expert weights to pinned CPU memory; loads them back on demand via PCIe.
+    # All computation stays on GPU.
+    expert_offload_num_resident: int = -1  # -1 = disabled; N = experts permanently on GPU
+    expert_offload_prefetch: str = "none"  # "none" | "speculative" | "frequency"
+    expert_offload_resident_selection: str = "first_n"  # "first_n" | "frequency" | "manual"
+    expert_offload_resident_ids: Optional[str] = None  # comma-separated IDs (manual mode)
+
     # Diffusion LLM
     dllm_algorithm: Optional[str] = None
     dllm_algorithm_config: Optional[str] = None
@@ -767,6 +775,7 @@ class ServerArgs:
         self._handle_eplb_and_dispatch()
         self._handle_expert_distribution_metrics()
         self._handle_elastic_ep()
+        self._handle_expert_offload()
 
         # Handle pipeline parallelism.
         self._handle_pipeline_parallelism()
@@ -2296,6 +2305,28 @@ class ServerArgs:
                 self.expert_distribution_recorder_buffer_size = x
             elif self.expert_distribution_recorder_mode is not None:
                 self.expert_distribution_recorder_buffer_size = 1000
+
+    def _handle_expert_offload(self):
+        """Validate expert weight offloading configuration."""
+        if self.expert_offload_num_resident < 0:
+            return  # Disabled — nothing to do.
+
+        # Mutual exclusion with KTransformers.
+        if self.kt_weight_path is not None:
+            raise ValueError(
+                "--expert-offload-num-resident is mutually exclusive with --kt-weight-path. "
+                "Use one strategy at a time."
+            )
+
+        logger.info(
+            f"[ExpertOffload] Enabled (UVM): num_resident={self.expert_offload_num_resident}, "
+            f"prefetch={self.expert_offload_prefetch!r}, "
+            f"resident_selection={self.expert_offload_resident_selection!r}. "
+            "Expert weights stored in CUDA Unified Memory. "
+            "Resident experts stay on GPU (VRAM speed). "
+            "Offloaded experts accessible via PCIe read-through (no quality loss). "
+            "CUDA graph compatible."
+        )
 
     def _handle_pipeline_parallelism(self):
         if self.pp_size > 1:
@@ -4464,6 +4495,39 @@ class ServerArgs:
             type=int,
             default=ServerArgs.kt_max_deferred_experts_per_token,
             help="[ktransformers parameter] Maximum number of experts deferred to CPU per token. All MoE layers except the final one use this value; the final layer always uses 0.",
+        )
+
+        # Expert weight offloading args (mutually exclusive with KTransformers)
+        parser.add_argument(
+            "--expert-offload-num-resident",
+            type=int,
+            default=-1,
+            help="Number of expert weights permanently resident on GPU per MoE layer. "
+            "-1 = disabled. Remaining experts are offloaded to pinned CPU memory and "
+            "loaded back to GPU on demand. Mutually exclusive with --kt-weight-path.",
+        )
+        parser.add_argument(
+            "--expert-offload-prefetch",
+            type=str,
+            default="none",
+            choices=["none", "speculative", "frequency"],
+            help="Prefetch strategy for expert weights. 'none' = no prefetch; "
+            "'speculative' = cross-layer correlation-based; 'frequency' = most-frequent.",
+        )
+        parser.add_argument(
+            "--expert-offload-resident-selection",
+            type=str,
+            default="first_n",
+            choices=["first_n", "frequency", "manual"],
+            help="Strategy for selecting which experts stay resident on GPU. "
+            "'first_n' = experts 0..N-1; 'manual' = explicit list via "
+            "--expert-offload-resident-ids.",
+        )
+        parser.add_argument(
+            "--expert-offload-resident-ids",
+            type=str,
+            default=None,
+            help="Comma-separated expert IDs to keep resident (for manual selection).",
         )
 
         # Diffusion LLM
