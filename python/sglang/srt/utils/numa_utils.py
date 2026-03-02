@@ -14,7 +14,7 @@ import psutil
 
 from sglang.srt.environ import envs
 from sglang.srt.server_args import ServerArgs
-from sglang.srt.utils import get_libnuma, is_cuda
+from sglang.srt.utils import is_cuda
 
 _is_cuda = is_cuda()
 
@@ -64,10 +64,21 @@ def _mp_set_executable(executable: str, debug_str: str):
 
 
 def get_numa_node_if_available(server_args: ServerArgs, gpu_id: int) -> Optional[int]:
+    """
+    Returns the NUMA node for the given GPU id. If it is not set in the server_args, it will try to query the NUMA node for the GPU.
+    If the NUMA node is not available, has already been configured externally, or the user lacks permission to set NUMA affinity, it will return None.
+
+    Args:
+        server_args: The server arguments.
+        gpu_id: The GPU id.
+
+    Returns:
+        The NUMA node for the given GPU id or None if it is not available.
+    """
     if server_args.numa_node is not None:
         return server_args.numa_node[gpu_id]
-    if is_numa_available(gpu_id):
-        queried_numa_node = get_numa_node_for_gpu(gpu_id)
+    if _is_numa_available(gpu_id):
+        queried_numa_node = _query_numa_node_for_gpu(gpu_id)
         if len(queried_numa_node) == 0:
             return None
         if len(queried_numa_node) > 1:
@@ -78,6 +89,30 @@ def get_numa_node_if_available(server_args: ServerArgs, gpu_id: int) -> Optional
             )
         return queried_numa_node[0]
     return None
+
+
+def get_libnuma():
+    libnuma = None
+
+    for libnuma_so in ["libnuma.so", "libnuma.so.1"]:
+        try:
+            libnuma = ctypes.CDLL(libnuma_so)
+        except OSError as e:
+            logger.error(f"{e}")
+            libnuma = None
+        if libnuma is not None:
+            break
+    return libnuma
+
+
+def numa_bind_to_node(node: int):
+    libnuma = get_libnuma()
+
+    if libnuma is None or libnuma.numa_available() < 0:
+        logger.error("numa not available on this system, skip bind action")
+    else:
+        libnuma.numa_run_on_node(ctypes.c_int(node))
+        libnuma.numa_set_preferred(ctypes.c_int(node))
 
 
 def _can_set_mempolicy() -> bool:
@@ -95,7 +130,7 @@ def _can_set_mempolicy() -> bool:
         return False
 
 
-def is_numa_available(device_id: int) -> bool:
+def _is_numa_available(device_id: int) -> bool:
     """
     Check if NUMA is available and not already configured externally.
     """
@@ -127,7 +162,7 @@ def is_numa_available(device_id: int) -> bool:
     return True
 
 
-def get_numa_node_for_gpu(device_id: int):
+def _query_numa_node_for_gpu(device_id: int):
     """
     Get the NUMA node affinity list for a GPU device.
 

@@ -3,9 +3,9 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 from sglang.srt.utils.numa_utils import (
-    get_numa_node_for_gpu,
+    _is_numa_available,
+    _query_numa_node_for_gpu,
     get_numa_node_if_available,
-    is_numa_available,
 )
 from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
 
@@ -15,16 +15,16 @@ register_cuda_ci(est_time=10, suite="stage-c-test-8-gpu-b200")
 
 
 class TestIsNumaAvailable(unittest.TestCase):
-    """Tests for is_numa_available on both NUMA and non-NUMA systems."""
+    """Tests for _is_numa_available on both NUMA and non-NUMA systems."""
 
     @patch("sglang.srt.utils.numa_utils._is_cuda", False)
     def test_returns_false_when_not_cuda(self):
-        self.assertFalse(is_numa_available(0))
+        self.assertFalse(_is_numa_available(0))
 
     @patch("sglang.srt.utils.numa_utils._is_cuda", True)
     @patch("os.path.isdir", return_value=False)
     def test_returns_false_when_no_numa_nodes(self, _mock_isdir):
-        self.assertFalse(is_numa_available(0))
+        self.assertFalse(_is_numa_available(0))
 
     @patch("sglang.srt.utils.numa_utils._is_cuda", True)
     @patch("os.path.isdir", return_value=True)
@@ -35,7 +35,7 @@ class TestIsNumaAvailable(unittest.TestCase):
         mock_psutil.Process.return_value = mock_process
         mock_psutil.cpu_count.return_value = 128
 
-        self.assertFalse(is_numa_available(0))
+        self.assertFalse(_is_numa_available(0))
 
     @patch("sglang.srt.utils.numa_utils._can_set_mempolicy", return_value=True)
     @patch("sglang.srt.utils.numa_utils._is_cuda", True)
@@ -50,7 +50,7 @@ class TestIsNumaAvailable(unittest.TestCase):
         mock_psutil.Process.return_value = mock_process
         mock_psutil.cpu_count.return_value = 128
 
-        self.assertTrue(is_numa_available(0))
+        self.assertTrue(_is_numa_available(0))
 
     @patch("sglang.srt.utils.numa_utils._can_set_mempolicy", return_value=False)
     @patch("sglang.srt.utils.numa_utils._is_cuda", True)
@@ -65,7 +65,7 @@ class TestIsNumaAvailable(unittest.TestCase):
         mock_psutil.Process.return_value = mock_process
         mock_psutil.cpu_count.return_value = 128
 
-        self.assertFalse(is_numa_available(0))
+        self.assertFalse(_is_numa_available(0))
 
     @patch("sglang.srt.utils.numa_utils._can_set_mempolicy", return_value=True)
     @patch("sglang.srt.utils.numa_utils._is_cuda", True)
@@ -80,12 +80,12 @@ class TestIsNumaAvailable(unittest.TestCase):
         mock_psutil.Process.return_value = mock_process
         mock_psutil.cpu_count.return_value = 8
 
-        is_numa_available(0)
+        _is_numa_available(0)
         mock_isdir.assert_called_with("/sys/devices/system/node/node1")
 
 
-class TestGetNumaNodeForGpu(unittest.TestCase):
-    """Tests for get_numa_node_for_gpu with mocked pynvml."""
+class TestQueryNumaNodeForGpu(unittest.TestCase):
+    """Tests for _query_numa_node_for_gpu with mocked pynvml."""
 
     @patch(
         "sglang.srt.utils.numa_utils.glob.glob",
@@ -104,7 +104,7 @@ class TestGetNumaNodeForGpu(unittest.TestCase):
         mock_pynvml.NVML_AFFINITY_SCOPE_NODE = 0
 
         with patch.dict("sys.modules", {"pynvml": mock_pynvml}):
-            result = get_numa_node_for_gpu(0)
+            result = _query_numa_node_for_gpu(0)
 
         self.assertEqual(result, [0])
         mock_pynvml.nvmlInit.assert_called_once()
@@ -126,7 +126,7 @@ class TestGetNumaNodeForGpu(unittest.TestCase):
         mock_pynvml.NVML_AFFINITY_SCOPE_NODE = 0
 
         with patch.dict("sys.modules", {"pynvml": mock_pynvml}):
-            result = get_numa_node_for_gpu(1)
+            result = _query_numa_node_for_gpu(1)
 
         self.assertEqual(result, [1])
 
@@ -148,7 +148,7 @@ class TestGetNumaNodeForGpu(unittest.TestCase):
         mock_pynvml.NVML_AFFINITY_SCOPE_NODE = 0
 
         with patch.dict("sys.modules", {"pynvml": mock_pynvml}):
-            result = get_numa_node_for_gpu(0)
+            result = _query_numa_node_for_gpu(0)
 
         self.assertEqual(result, [1, 3])
 
@@ -167,7 +167,7 @@ class TestGetNumaNodeForGpu(unittest.TestCase):
         mock_pynvml.NVML_AFFINITY_SCOPE_NODE = 0
 
         with patch.dict("sys.modules", {"pynvml": mock_pynvml}):
-            result = get_numa_node_for_gpu(0)
+            result = _query_numa_node_for_gpu(0)
 
         self.assertEqual(result, [])
 
@@ -185,13 +185,13 @@ class TestGetNumaNodeForGpu(unittest.TestCase):
         mock_pynvml.NVML_AFFINITY_SCOPE_NODE = 0
 
         with patch.dict("sys.modules", {"pynvml": mock_pynvml}):
-            get_numa_node_for_gpu(0)
+            _query_numa_node_for_gpu(0)
 
         mock_pynvml.nvmlShutdown.assert_called_once()
 
 
 class TestGetNumaNodeIfAvailable(unittest.TestCase):
-    """Tests for get_numa_node_if_available combining is_numa_available + get_numa_node_for_gpu."""
+    """Tests for get_numa_node_if_available combining _is_numa_available + _query_numa_node_for_gpu."""
 
     def _make_server_args(self, numa_node=None):
         args = MagicMock()
@@ -205,39 +205,39 @@ class TestGetNumaNodeIfAvailable(unittest.TestCase):
         self.assertEqual(get_numa_node_if_available(args, 2), 0)
         self.assertEqual(get_numa_node_if_available(args, 3), 1)
 
-    @patch("sglang.srt.utils.numa_utils.is_numa_available", return_value=False)
+    @patch("sglang.srt.utils.numa_utils._is_numa_available", return_value=False)
     def test_returns_none_when_numa_not_available(self, _mock_avail):
         args = self._make_server_args(numa_node=None)
         self.assertIsNone(get_numa_node_if_available(args, 0))
 
-    @patch("sglang.srt.utils.numa_utils.get_numa_node_for_gpu", return_value=[])
-    @patch("sglang.srt.utils.numa_utils.is_numa_available", return_value=True)
+    @patch("sglang.srt.utils.numa_utils._query_numa_node_for_gpu", return_value=[])
+    @patch("sglang.srt.utils.numa_utils._is_numa_available", return_value=True)
     def test_returns_none_when_query_returns_empty(self, _mock_avail, _mock_gpu):
         args = self._make_server_args(numa_node=None)
         self.assertIsNone(get_numa_node_if_available(args, 0))
 
-    @patch("sglang.srt.utils.numa_utils.get_numa_node_for_gpu", return_value=[1])
-    @patch("sglang.srt.utils.numa_utils.is_numa_available", return_value=True)
+    @patch("sglang.srt.utils.numa_utils._query_numa_node_for_gpu", return_value=[1])
+    @patch("sglang.srt.utils.numa_utils._is_numa_available", return_value=True)
     def test_returns_queried_single_node(self, _mock_avail, _mock_gpu):
         args = self._make_server_args(numa_node=None)
         self.assertEqual(get_numa_node_if_available(args, 0), 1)
 
-    @patch("sglang.srt.utils.numa_utils.get_numa_node_for_gpu", return_value=[0, 2])
-    @patch("sglang.srt.utils.numa_utils.is_numa_available", return_value=True)
+    @patch("sglang.srt.utils.numa_utils._query_numa_node_for_gpu", return_value=[0, 2])
+    @patch("sglang.srt.utils.numa_utils._is_numa_available", return_value=True)
     def test_returns_first_node_when_multiple_found(self, _mock_avail, _mock_gpu):
         args = self._make_server_args(numa_node=None)
         self.assertEqual(get_numa_node_if_available(args, 0), 0)
 
-    @patch("sglang.srt.utils.numa_utils.get_numa_node_for_gpu", return_value=[0, 2])
-    @patch("sglang.srt.utils.numa_utils.is_numa_available", return_value=True)
+    @patch("sglang.srt.utils.numa_utils._query_numa_node_for_gpu", return_value=[0, 2])
+    @patch("sglang.srt.utils.numa_utils._is_numa_available", return_value=True)
     def test_logs_warning_when_multiple_nodes(self, _mock_avail, _mock_gpu):
         args = self._make_server_args(numa_node=None)
         with self.assertLogs("sglang.srt.utils.numa_utils", level="WARNING") as cm:
             get_numa_node_if_available(args, 0)
         self.assertTrue(any("Multiple NUMA nodes" in msg for msg in cm.output))
 
-    @patch("sglang.srt.utils.numa_utils.is_numa_available", return_value=True)
-    @patch("sglang.srt.utils.numa_utils.get_numa_node_for_gpu", return_value=[1])
+    @patch("sglang.srt.utils.numa_utils._is_numa_available", return_value=True)
+    @patch("sglang.srt.utils.numa_utils._query_numa_node_for_gpu", return_value=[1])
     def test_explicit_server_args_takes_precedence(self, _mock_gpu, _mock_avail):
         args = self._make_server_args(numa_node=[5, 6])
         result = get_numa_node_if_available(args, 0)
