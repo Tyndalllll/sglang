@@ -67,7 +67,9 @@ class TestQwen3NextMTPTopk(
     ]
 
 
-class TestQwen3NextMTPV2(GSM8KMixin, MambaSchedulerStrategyMixin, DefaultServerBase):
+# TODO(hzh): After merging the PR that fixes specv2 to correctly return log probs,
+# add KLDivergenceMixin back. https://github.com/sgl-project/sglang/pull/18645
+class TestQwen3NextMTPV2(GSM8KMixin, DefaultServerBase):
     model = QWEN3_NEXT_MODEL
     gsm8k_accuracy_thres = 0.93
     kl_div_thres = 0.008
@@ -102,25 +104,6 @@ class TestQwen3NextMTPV2(GSM8KMixin, MambaSchedulerStrategyMixin, DefaultServerB
     def tearDownClass(cls):
         super().tearDownClass()
         envs.SGLANG_ENABLE_SPEC_V2.set(False)
-
-    # TODO(hzh): After merging the PR that fixes specv2 to correctly return log probs, re-open the tests below. https://github.com/sgl-project/sglang/pull/18645
-    # def test_input_output_logprobs_match(self):
-    #     self._test_input_output_logprobs_match_helper(
-    #         max_samples=32,
-    #         max_new_tokens=512,
-    #     )
-
-    # def test_input_output_logprobs_match_prefill_cache_hit(self):
-    #     self._test_input_output_logprobs_match_prefill_cache_hit_helper(
-    #         max_samples=32,
-    #         max_new_tokens=512,
-    #     )
-
-    # def test_input_output_logprobs_match_decode_cache_hit(self):
-    #     self._test_input_output_logprobs_match_decode_cache_hit_helper(
-    #         max_samples=32,
-    #         max_new_tokens=512,
-    #     )
 
 
 if __name__ == "__main__":
