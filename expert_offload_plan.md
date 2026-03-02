@@ -431,3 +431,28 @@ overhead.
 4. **Quality test**: Decode output identical to eager decode (no masked experts)
 5. **Memory test**: GPU memory usage ~ resident_experts x expert_size x num_layers + non-expert
 6. **Prefetch test** (optional): Enable speculative prefetch, verify throughput improvement vs no prefetch
+
+--
+
+## Test command line
+```
+python3 -m sglang.launch_server --model-path /models/GLM-5-FP8 \
+  --host 0.0.0.0 --port 9090 \
+  --page-size 256 \
+  --mem-fraction-static 0.85 --tensor-parallel-size 8 \
+  --hicache-io-backend kernel \
+  --hicache-mem-layout page_first \
+  --chunked-prefill-size 16384 \
+  --attention-backend flashinfer \
+  --reasoning-parser glm45 \
+  --decode-log-interval 2 \
+  --speculative-algorithm EAGLE \
+  --speculative-eagle-topk 1 \
+  --speculative-num-draft-tokens 4 \
+  --speculative-num-steps 3 \
+  --tool-call-parser glm47 \
+  --expert-offload-num-resident 200 \
+  --expert-offload-prefetch speculative \
+  --expert-offload-resident-selection frequency \
+  --enable-flashinfer-allreduce-fusion
+```

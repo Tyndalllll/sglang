@@ -77,6 +77,11 @@ class ExpertOffloadManager:
         # Dedicated stream for async prefetch operations.
         self.prefetch_stream: torch.cuda.Stream = torch.cuda.Stream(device=device)
 
+        # Per-layer adaptive resident selection state.
+        self._expert_freq: Optional[torch.Tensor] = None
+        self._warmup_tokens: int = 0
+        self._warmup_done: bool = False
+
     # ------------------------------------------------------------------
     # Initialization
     # ------------------------------------------------------------------
@@ -287,6 +292,131 @@ class ExpertOffloadManager:
             # (The actual managed tensors are on the layer object itself.)
             # This method is called by the wrapper which has access to layer.
             pass  # See ExpertOffloadWrapperMethod.prefetch_experts_on_layer
+
+    # ------------------------------------------------------------------
+    # Per-layer adaptive resident selection (warmup-then-readvise)
+    # ------------------------------------------------------------------
+
+    # Minimum batch size to consider a forward pass as real prefill traffic.
+    # Pre-capture warmup and decode use small batch sizes with dummy/uniform
+    # routing — their data would pollute the frequency distribution.
+    _MIN_TOKENS_FOR_FREQUENCY = 64
+
+    def record_expert_usage(
+        self, topk_ids: torch.Tensor, layer: torch.nn.Module
+    ) -> None:
+        """Record expert routing frequencies from real prefill passes.
+
+        Only counts passes with >= ``_MIN_TOKENS_FOR_FREQUENCY`` tokens to
+        filter out dummy pre-capture warmup runs and single-token decode.
+        After accumulating ``config.warmup_tokens`` routed tokens, computes
+        the optimal per-layer resident set and calls ``cudaMemAdvise``.
+
+        Args:
+            topk_ids: shape ``[num_tokens, top_k]``, expert indices chosen by
+                the router for the current forward pass.
+            layer: the ``FusedMoE`` layer module (needed to access managed
+                tensors for ``cudaMemAdvise``/``cudaMemPrefetchAsync``).
+        """
+        if self._warmup_done or self.config.resident_selection != "frequency":
+            return
+
+        # Skip during CUDA graph capture — .cpu() is not permitted.
+        if torch.cuda.is_current_stream_capturing():
+            return
+
+        num_tokens = topk_ids.shape[0]
+
+        # Ignore small batches (dummy warmup / decode leak).
+        if num_tokens < self._MIN_TOKENS_FOR_FREQUENCY:
+            return
+
+        # Lazy-init the frequency tensor on first call.
+        if self._expert_freq is None:
+            self._expert_freq = torch.zeros(
+                self.config.num_local_experts, dtype=torch.int64, device="cpu"
+            )
+
+        # Accumulate frequencies on CPU.
+        ids_cpu = topk_ids.detach().reshape(-1).cpu()
+        counts = torch.bincount(ids_cpu, minlength=self.config.num_local_experts)
+        self._expert_freq += counts
+
+        self._warmup_tokens += num_tokens * topk_ids.shape[1]
+        if self._warmup_tokens >= self.config.warmup_tokens:
+            self._readvise_from_frequency(layer)
+
+    def _readvise_from_frequency(self, layer: torch.nn.Module) -> None:
+        """Recompute resident set from frequency data and re-advise UVM pages."""
+        assert self._expert_freq is not None
+        self._warmup_done = True
+
+        num_resident = self.config.num_resident_experts
+        # Top-K most frequently routed experts become the new resident set.
+        _, top_ids = self._expert_freq.topk(num_resident)
+        new_resident_ids = sorted(top_ids.tolist())
+        new_resident_set = set(new_resident_ids)
+
+        old_resident_set = set(self.resident_expert_ids)
+
+        promoted = new_resident_set - old_resident_set
+        demoted = old_resident_set - new_resident_set
+
+        if not promoted and not demoted:
+            logger.info(
+                f"[ExpertOffload] Layer {self.config.layer_idx}: "
+                f"warmup complete, resident set unchanged"
+            )
+            # Free frequency tensor.
+            self._expert_freq = None
+            return
+
+        logger.info(
+            f"[ExpertOffload] Layer {self.config.layer_idx}: "
+            f"readvised {len(promoted)} promoted, {len(demoted)} demoted "
+            f"(new residents: {new_resident_ids})"
+        )
+
+        # Apply cudaMemAdvise + prefetch for each managed parameter.
+        for param_name in self._expert_param_names:
+            managed: torch.Tensor = getattr(layer, param_name)
+
+            # Promote: prefer GPU
+            for eid in promoted:
+                expert_slice = managed[eid]
+                uvm_advise(
+                    expert_slice, ADVISE_SET_PREFERRED_LOCATION, self.device_id
+                )
+
+            # Demote: prefer CPU
+            for eid in demoted:
+                expert_slice = managed[eid]
+                uvm_advise(
+                    expert_slice, ADVISE_SET_PREFERRED_LOCATION, CUDA_CPU_DEVICE
+                )
+
+            # Prefetch promoted experts to GPU.
+            if promoted:
+                self._prefetch_experts_to_device(
+                    managed, sorted(promoted), self.device_id
+                )
+            # Prefetch demoted experts to CPU.
+            if demoted:
+                self._prefetch_experts_to_device(
+                    managed, sorted(demoted), CUDA_CPU_DEVICE
+                )
+
+        # Wait for prefetch to complete.
+        self.prefetch_stream.synchronize()
+
+        # Update ID lists.
+        self.resident_expert_ids = new_resident_ids
+        self.offloaded_expert_ids = [
+            i for i in range(self.config.num_local_experts) if i not in new_resident_set
+        ]
+
+        # Free frequency tensor.
+        self._expert_freq = None
 
     # ------------------------------------------------------------------
     # Helpers

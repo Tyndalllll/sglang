@@ -38,9 +38,10 @@ class ExpertOffloadConfig:
     num_local_experts: int
     num_resident_experts: int      # experts whose pages are kept on GPU
     prefetch_strategy: str         # "none" | "speculative" | "frequency"
-    resident_selection: str        # "first_n" | "manual"
+    resident_selection: str        # "first_n" | "frequency" | "manual"
     resident_expert_ids: Optional[List[int]]  # explicit IDs for "manual" mode
     num_layers: Optional[int]      # total MoE layers (for prefetch coordination)
+    warmup_tokens: int = 4096      # routed tokens to collect before readvise
 
     @property
     def num_offloaded_experts(self) -> int:
