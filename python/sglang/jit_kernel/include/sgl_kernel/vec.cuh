@@ -44,8 +44,17 @@ struct alignas(sizeof(T) * N) AlignedStorage {
 template <typename T, std::size_t N>
 struct AlignedVector {
  private:
-  /// NOTE: 1. must be pow of two 2. 16 * 8 = 128 byte, which is the max vector size supported by most devices
-  static_assert((N > 0 && (N & (N - 1)) == 0) && sizeof(T) * N <= 32, "CUDA only support at most 256B vector op");
+#if !SGL_ARCH_IS_BLACKWELL_PLUS
+  // Pre-Blackwell: native vector ops are at most 128-bit (16 bytes)
+  static_assert(
+      (N > 0 && (N & (N - 1)) == 0) && sizeof(T) * N <= 16,
+      "256-bit vector ops require Blackwell+ (SM >= 100)");
+#else
+  // Blackwell+: allow up to 256-bit (32 bytes)
+  static_assert(
+      (N > 0 && (N & (N - 1)) == 0) && sizeof(T) * N <= 32,
+      "CUDA only supports at most 256-bit vector op");
+#endif
   using element_t = typename details::sized_int<T>;
   using storage_t = AlignedStorage<element_t, N>;
 
