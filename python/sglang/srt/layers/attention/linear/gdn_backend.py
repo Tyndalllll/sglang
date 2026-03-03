@@ -68,6 +68,14 @@ class GDNKernelDispatcher:
             )
 
             self.decode_kernel = CuteDSLGDNKernel()
+        elif decode_backend.is_flashinfer():
+            if not is_cuda():
+                raise ValueError("FlashInfer GDN backend requires CUDA")
+            from sglang.srt.layers.attention.linear.kernels.gdn_flashinfer import (
+                FlashInferGDNKernel,
+            )
+
+            self.decode_kernel = FlashInferGDNKernel()
         else:
             raise ValueError(f"Unsupported GDN decode backend: {decode_backend}")
 
@@ -76,6 +84,11 @@ class GDNKernelDispatcher:
         elif prefill_backend.is_cutedsl():
             raise ValueError(
                 "CuTe DSL backend only supports decode, not prefill. "
+                "Use --linear-attn-prefill-backend triton instead."
+            )
+        elif prefill_backend.is_flashinfer():
+            raise ValueError(
+                "FlashInfer GDN backend does not support prefill. "
                 "Use --linear-attn-prefill-backend triton instead."
             )
         else:
@@ -185,6 +198,10 @@ class GDNAttnBackend(MambaAttnBackendBase):
         decode_backend = get_linear_attn_decode_backend()
         prefill_backend = get_linear_attn_prefill_backend()
         self.kernel_dispatcher = GDNKernelDispatcher(decode_backend, prefill_backend)
+        # K-contiguous pool is used when FlashInfer decode is selected.
+        # The Triton prefill kernel handles this via IS_PRETRANSPOSED strides,
+        # so no gather/scatter is needed at the prefill callsite.
+        self._use_flashinfer_pool = decode_backend.is_flashinfer()
 
     def forward_decode(
         self,
@@ -356,6 +373,12 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 retrieve_parent_token=retrieve_parent_token,
             )
         else:
+            # K-contiguous pool (flashinfer decode): pass the pool directly using
+            # IS_PRETRANSPOSED strides in the Triton kernel — no gather/scatter needed.
+            use_pretransposed = self._use_flashinfer_pool and not (
+                is_npu() or is_cpu()
+            )
+
             core_attn_out, last_recurrent_state, h = self.kernel_dispatcher.extend(
                 q=query,
                 k=key,
@@ -365,7 +388,9 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 ssm_states=ssm_states,
                 cache_indices=cache_indices,
                 query_start_loc=query_start_loc,
+                is_ssm_pretransposed=use_pretransposed,
             )
+
             if is_npu() or is_cpu():
                 last_recurrent_state = last_recurrent_state.to(
                     ssm_states.dtype, copy=False

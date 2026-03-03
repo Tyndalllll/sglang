@@ -267,6 +267,24 @@ class MambaPool:
                 dtype=ssm_dtype,
                 device=device,
             )
+            # For FlashInfer GDN backend, make the pool K-contiguous so that
+            # .transpose(-2,-1) gives a zero-copy V-contiguous [pool, HV, K, V]
+            # view compatible with gated_delta_rule_decode_pretranspose.
+            from sglang.srt.server_args import get_global_server_args
+
+            _server_args = get_global_server_args()
+            _decode_backend = (
+                _server_args.linear_attn_decode_backend
+                or _server_args.linear_attn_backend
+            )
+            _use_flashinfer_gdn = (
+                len(temporal_state_shape) == 3
+                and _decode_backend == "flashinfer"
+            )
+            if _use_flashinfer_gdn:
+                temporal_state = (
+                    temporal_state.transpose(-2, -1).contiguous().transpose(-2, -1)
+                )
             if speculative_num_draft_tokens is not None:
                 # Cache intermediate SSM states per draft token during target verify
                 # Shape: [num_layers, size + 1, speculative_num_draft_tokens, HV, K, V]
@@ -282,6 +300,12 @@ class MambaPool:
                     dtype=ssm_dtype,
                     device="cuda",
                 )
+                if _use_flashinfer_gdn:
+                    intermediate_ssm_state_cache = (
+                        intermediate_ssm_state_cache.transpose(-2, -1)
+                        .contiguous()
+                        .transpose(-2, -1)
+                    )
                 # Cache intermediate conv windows (last K-1 inputs) per draft token during target verify
                 # Shape: [num_layers, size + 1, speculative_num_draft_tokens, dim, K-1]
                 intermediate_conv_window_cache = [

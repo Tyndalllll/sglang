@@ -215,7 +215,7 @@ MAMBA_SSM_DTYPE_CHOICES = ["float32", "bfloat16", "float16"]
 MAMBA_SCHEDULER_STRATEGY_CHOICES = ["auto", "no_buffer", "extra_buffer"]
 
 MAMBA_BACKEND_CHOICES = ["triton", "flashinfer"]
-LINEAR_ATTN_KERNEL_BACKEND_CHOICES = ["triton", "cutedsl"]
+LINEAR_ATTN_KERNEL_BACKEND_CHOICES = ["triton", "cutedsl", "flashinfer"]
 
 
 # Allow external code to add more choices
@@ -747,6 +747,7 @@ class ServerArgs:
         self._handle_sampling_backend()
         self._handle_attention_backend_compatibility()
         self._handle_mamba_backend()
+        self._handle_linear_attn_backend()
         self._handle_kv4_compatibility()
         self._handle_page_size()
         self._handle_amd_specifics()
@@ -2222,6 +2223,25 @@ class ServerArgs:
                 raise ValueError(
                     "FlashInfer mamba module not available, please check flashinfer installation."
                 )
+
+    def _handle_linear_attn_backend(self):
+        # --linear-attn-backend flashinfer is not supported: FlashInfer only
+        # has a decode kernel. Use --linear-attn-decode-backend flashinfer instead.
+        if self.linear_attn_backend == "flashinfer":
+            raise ValueError(
+                "--linear-attn-backend flashinfer is not supported. "
+                "FlashInfer only provides a decode kernel. "
+                "Use --linear-attn-decode-backend flashinfer instead."
+            )
+
+        # The FlashInfer GDN decode path uses a bf16 state kernel.
+        decode = self.linear_attn_decode_backend or self.linear_attn_backend
+        if decode == "flashinfer" and self.mamba_ssm_dtype != "bfloat16":
+            raise ValueError(
+                "--linear-attn-decode-backend flashinfer requires "
+                "--mamba-ssm-dtype bfloat16, "
+                f"got {self.mamba_ssm_dtype!r}"
+            )
 
     def _handle_context_parallelism(self):
         if self.attn_cp_size > 1:
