@@ -83,6 +83,11 @@ namespace device {
 #define SGL_ARCH_IS_BLACKWELL_PLUS 0
 #endif
 
+// Maximum vector size in bytes supported by current architecture.
+// Pre-Blackwell / AMD: 128-bit (16 bytes)
+// Blackwell+:          256-bit (32 bytes)
+inline constexpr std::size_t kMaxVecBytes = SGL_ARCH_IS_BLACKWELL_PLUS ? 32 : 16;
+
 inline constexpr auto kWarpThreads = 32u;
 inline constexpr auto kFullMask = 0xffffffffu;
 
