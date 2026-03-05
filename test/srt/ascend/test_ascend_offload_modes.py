@@ -1,7 +1,7 @@
 import unittest
-import requests
-from types import SimpleNamespace
 from urllib.parse import urlparse
+
+import requests
 
 from sglang.srt.utils import kill_process_tree
 from sglang.test.test_utils import (
