@@ -77,12 +77,12 @@ class TestAscendOffloadModes(CustomTestCase):
                     self.assertEqual(
                         response.status_code,
                         200,
-                        f"The request status code is not 200, server failed to respond for {offload_mode}"
+                        f"The request status code is not 200, server failed to respond for {offload_mode}",
                     )
                     self.assertIn(
                         "Paris",
                         response.text,
-                        f"The inference result does not include Paris, server failed to respond for {offload_mode}"
+                        f"The inference result does not include Paris, server failed to respond for {offload_mode}",
                     )
                 finally:
                     kill_process_tree(process.pid)
