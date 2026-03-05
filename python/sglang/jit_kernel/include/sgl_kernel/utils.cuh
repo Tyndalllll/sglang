@@ -74,10 +74,10 @@ namespace device {
 
 // Architecture feature macros
 // SGL_ARCH_IS_HOPPER_PLUS:    SM >= 90 (Hopper, Blackwell, ...)
-// SGL_ARCH_IS_BLACKWELL_PLUS: SM >= 100 (Blackwell, ...)
+// SGL_ARCH_IS_BLACKWELL_PLUS: SM >= 100 && CUDA >= 12.9 (Blackwell, ...)
 #if !defined(USE_ROCM) && defined(__CUDA_ARCH__)
 #define SGL_ARCH_IS_HOPPER_PLUS (__CUDA_ARCH__ >= 900)
-#define SGL_ARCH_IS_BLACKWELL_PLUS (__CUDA_ARCH__ >= 1000)
+#define SGL_ARCH_IS_BLACKWELL_PLUS ((__CUDA_ARCH__ >= 1000) && (CUDA_VERSION >= 12090))
 #else
 #define SGL_ARCH_IS_HOPPER_PLUS 0
 #define SGL_ARCH_IS_BLACKWELL_PLUS 0
