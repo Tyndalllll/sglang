@@ -1318,6 +1318,7 @@ multimodal_model_archs = [
     "MiDashengLMModel",
     "StepVLForConditionalGeneration",
     "KimiK25ForConditionalGeneration",
+    "PaliGemmaForConditionalGeneration",
 ]
 
 piecewise_cuda_graph_disabled_model_archs = [
