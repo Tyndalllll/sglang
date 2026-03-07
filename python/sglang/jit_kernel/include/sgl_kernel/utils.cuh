@@ -72,12 +72,28 @@ namespace device {
 
 #define SGL_DEVICE __forceinline__ __device__
 
+// Architecture feature macros
+// SGL_ARCH_IS_HOPPER_PLUS:    SM >= 90 (Hopper, Blackwell, ...)
+// SGL_ARCH_IS_BLACKWELL_PLUS: SM >= 100 && CUDA >= 12.9 (Blackwell, ...)
+#if !defined(USE_ROCM) && defined(__CUDA_ARCH__)
+#define SGL_ARCH_IS_HOPPER_PLUS (__CUDA_ARCH__ >= 900)
+#define SGL_ARCH_IS_BLACKWELL_PLUS ((__CUDA_ARCH__ >= 1000) && (CUDA_VERSION >= 12090))
+#else
+#define SGL_ARCH_IS_HOPPER_PLUS 0
+#define SGL_ARCH_IS_BLACKWELL_PLUS 0
+#endif
+
+// Maximum vector size in bytes supported by current architecture.
+// Pre-Blackwell / AMD: 128-bit (16 bytes)
+// Blackwell+:          256-bit (32 bytes)
+inline constexpr std::size_t kMaxVecBytes = SGL_ARCH_IS_BLACKWELL_PLUS ? 32 : 16;
+
 inline constexpr auto kWarpThreads = 32u;
 inline constexpr auto kFullMask = 0xffffffffu;
 
 template <bool kUsePDL>
 SGL_DEVICE void PDLWaitPrimary() {
-#if !defined(USE_ROCM) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+#if SGL_ARCH_IS_HOPPER_PLUS
   if constexpr (kUsePDL) {
     asm volatile("griddepcontrol.wait;" ::: "memory");
   }
@@ -86,7 +102,7 @@ SGL_DEVICE void PDLWaitPrimary() {
 
 template <bool kUsePDL>
 SGL_DEVICE void PDLTriggerSecondary() {
-#if !defined(USE_ROCM) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+#if SGL_ARCH_IS_HOPPER_PLUS
   if constexpr (kUsePDL) {
     asm volatile("griddepcontrol.launch_dependents;" :::);
   }

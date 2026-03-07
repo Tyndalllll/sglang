@@ -58,6 +58,7 @@ __global__ void qknorm_across_heads_reg_kernel(
     const T* __restrict__ k_weight,
     int vec_hidden_size,
     float eps) {
+  if constexpr (VEC_SIZE_IN_BYTE > device::kMaxVecBytes) return;
   constexpr int inner_loop = VEC_SIZE_IN_BYTE == 16 ? 4 : 8;
 
   __shared__ float shared_memory[64];  // Used for CTA reduce, store both Q and K rsqrt
