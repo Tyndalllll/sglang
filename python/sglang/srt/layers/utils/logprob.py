@@ -68,11 +68,13 @@ def get_top_logprobs_raw(
     top_logprobs_nums: List[int],
     stage: LogprobStage,
     extend_logprob_pruned_lens_cpu: Optional[List[int]] = None,
+    delay_cpu_copy: bool = False,
 ):
     max_k = max(top_logprobs_nums)
     values, indices = logprobs.topk(max_k, dim=-1)
-    values = values.tolist()
-    indices = indices.tolist()
+    if not delay_cpu_copy:
+        values = values.tolist()
+        indices = indices.tolist()
 
     top_logprobs_val = []
     top_logprobs_idx = []
@@ -110,36 +112,46 @@ def get_top_logprobs_prefill(
 def get_top_logprobs(
     logprobs: torch.Tensor,
     top_logprobs_nums: List[int],
+    delay_cpu_copy: bool = False,
 ):
-    return get_top_logprobs_raw(logprobs, top_logprobs_nums, stage=LogprobStage.DECODE)
+    return get_top_logprobs_raw(
+        logprobs,
+        top_logprobs_nums,
+        stage=LogprobStage.DECODE,
+        delay_cpu_copy=delay_cpu_copy,
+    )
 
 
 def get_token_ids_logprobs_raw(
     logprobs: torch.Tensor,
-    token_ids_logprobs: List[Optional[List[int]]],
+    token_ids_logprobs_list: List[Optional[List[int]]],
     stage: LogprobStage,
     extend_logprob_pruned_lens_cpu: Optional[List[int]] = None,
     delay_cpu_copy: bool = False,
 ):
     vals, idxs = [], []
+    token_ids_logprobs_tensor = torch.tensor(
+        token_ids_logprobs_list, dtype=torch.long
+    ).to(logprobs.device, non_blocking=True)
     if stage == LogprobStage.DECODE:
-        for i, token_ids in enumerate(token_ids_logprobs):
+        for i, token_ids in enumerate(token_ids_logprobs_list):
             if token_ids is None:
                 vals.append([])
                 idxs.append([])
             else:
-                vals.append(logprobs[i, token_ids].tolist())
+                row = logprobs[i, token_ids_logprobs_tensor[i]]
+                vals.append(row if delay_cpu_copy else row.tolist())
                 idxs.append(token_ids)
     else:  # prefill
         pt = 0
-        for token_ids, pruned_len in zip(
-            token_ids_logprobs, extend_logprob_pruned_lens_cpu
+        for i, (token_ids, pruned_len) in enumerate(
+            zip(token_ids_logprobs_list, extend_logprob_pruned_lens_cpu)
         ):
             if pruned_len <= 0:
                 vals.append([])
                 idxs.append([])
                 continue
-            pos_logprobs = logprobs[pt : pt + pruned_len, token_ids]
+            pos_logprobs = logprobs[pt : pt + pruned_len, token_ids_logprobs_tensor[i]]
             vals.append(pos_logprobs if delay_cpu_copy else pos_logprobs.tolist())
             idxs.append([token_ids for _ in range(pruned_len)])
             pt += pruned_len
@@ -158,9 +170,12 @@ def get_token_ids_logprobs_prefill(
     )
 
 
-def get_token_ids_logprobs(logprobs, token_ids_logprobs):
+def get_token_ids_logprobs(logprobs, token_ids_logprobs, delay_cpu_copy=False):
     return get_token_ids_logprobs_raw(
-        logprobs, token_ids_logprobs, stage=LogprobStage.DECODE
+        logprobs,
+        token_ids_logprobs,
+        stage=LogprobStage.DECODE,
+        delay_cpu_copy=delay_cpu_copy,
     )
 
 
