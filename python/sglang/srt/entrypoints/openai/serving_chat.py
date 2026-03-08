@@ -705,6 +705,14 @@ class OpenAIServingChat(OpenAIServingBase):
             )
 
         incremental_ids = full_ids[len(prefix_ids) :]
+        # Fault tolerance: templates like qwen3 insert a trailing `\n` after
+        # the last assistant message.  Its loss-mask is 0, so we only prepend
+        # it for alignment when it really is a whitespace-only token.
+        if (
+            prefix_ids[-1] != request.pretokenized_token_ids[-1]
+            and self.tokenizer_manager.tokenizer.decode([prefix_ids[-1]]).strip() == ""
+        ):
+            incremental_ids = [prefix_ids[-1]] + incremental_ids
         prompt_ids = list(request.pretokenized_token_ids) + incremental_ids
 
         # Decode prompt_ids to text for the prompt field
