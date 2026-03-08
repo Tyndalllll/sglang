@@ -3,7 +3,7 @@ from __future__ import annotations
 import copy
 import json
 import logging
-from python.sglang.srt.entrypoints.openai.protocol import ChatCompletionMessageParam
+from sglang.srt.entrypoints.openai.protocol import ChatCompletionMessageParam
 import time
 import uuid
 from typing import TYPE_CHECKING, Any, AsyncGenerator, Dict, List, Optional, Union
@@ -1102,6 +1102,16 @@ class OpenAIServingChat(OpenAIServingBase):
                 else None
             )
 
+            # Extract response_token_ids from output_token_logprobs when logprobs enabled
+            choice_response_token_ids = None
+            if request.logprobs:
+                output_token_logprobs = ret_item["meta_info"].get(
+                    "output_token_logprobs", []
+                )
+                choice_response_token_ids = [
+                    entry[1] for entry in output_token_logprobs
+                ]
+
             choice_data = ChatCompletionResponseChoice(
                 index=idx,
                 message=ChatMessage(
@@ -1119,6 +1129,7 @@ class OpenAIServingChat(OpenAIServingBase):
                 ),
                 hidden_states=hidden_states,
                 prompt_token_ids=choice_prompt_token_ids,
+                response_token_ids=choice_response_token_ids,
             )
             choices.append(choice_data)
 
@@ -1150,8 +1161,8 @@ class OpenAIServingChat(OpenAIServingBase):
         """
         token_logprobs = []
 
-        for token_idx, (token, token_id, logprob) in enumerate(
-            zip(logprobs.tokens, logprobs.token_ids, logprobs.token_logprobs)
+        for token_idx, (token, logprob) in enumerate(
+            zip(logprobs.tokens, logprobs.token_logprobs)
         ):
             token_bytes = list(token.encode("utf-8"))
             top_logprobs = []
@@ -1173,7 +1184,6 @@ class OpenAIServingChat(OpenAIServingBase):
             token_logprobs.append(
                 ChatCompletionTokenLogprob(
                     token=token,
-                    token_id=token_id,
                     bytes=token_bytes,
                     logprob=logprob,
                     top_logprobs=top_logprobs,
