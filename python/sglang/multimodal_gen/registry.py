@@ -336,7 +336,7 @@ class ModelInfo:
     pipeline_config_cls: Type[PipelineConfig]
 
 
-def _get_diffusers_model_info() -> ModelInfo:
+def _get_diffusers_model_info(model_path: str) -> ModelInfo:
     """
     Get model info for diffusers backend.
 
