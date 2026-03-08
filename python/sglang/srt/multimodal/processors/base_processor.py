@@ -367,6 +367,7 @@ class BaseMultimodalProcessor(ABC):
                         result[feature_name], torch.Tensor
                     ):
                         result[feature_name] = result[feature_name].to("cpu")
+                        result[feature_name].share_memory_()
 
         return result
 
