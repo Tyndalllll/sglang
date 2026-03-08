@@ -2,7 +2,8 @@ import itertools
 
 import pytest
 import torch
-import triton
+
+from sglang.srt.triton_utils import triton
 
 
 def sglang_aot_qknorm(

@@ -4,9 +4,8 @@
 from typing import List, Optional, Union
 
 import torch
-import triton
-import triton.language as tl
 
+from sglang.srt.triton_utils import tl, triton
 from sglang.srt.utils import get_device_core_count
 
 

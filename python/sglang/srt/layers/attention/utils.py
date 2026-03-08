@@ -1,7 +1,6 @@
 import torch
-import triton
-import triton.language as tl
 
+from sglang.srt.triton_utils import tl, triton
 from sglang.srt.utils import is_cuda
 
 _FLASHMLA_CREATE_KV_BLOCK_SIZE = 4096

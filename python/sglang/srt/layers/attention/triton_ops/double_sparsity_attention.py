@@ -1,8 +1,7 @@
 import torch
-import triton
-import triton.language as tl
 
 from sglang.srt.server_args import get_global_server_args
+from sglang.srt.triton_utils import tl, triton
 from sglang.srt.utils import is_cuda, is_hip
 
 _is_cuda = is_cuda()

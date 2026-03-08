@@ -4,10 +4,9 @@
 from typing import List, Optional
 
 import torch
-import triton
-import triton.language as tl
 
 from sglang.srt.layers.attention.utils import create_flashinfer_kv_indices_triton
+from sglang.srt.triton_utils import tl, triton
 
 
 class ForwardBatchDeepSeekMHAMixin:

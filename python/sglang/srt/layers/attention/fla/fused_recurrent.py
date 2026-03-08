@@ -5,11 +5,10 @@
 from typing import Optional, Tuple
 
 import torch
-import triton
-import triton.language as tl
 
 from sglang.srt.layers.attention.fla.op import exp
 from sglang.srt.layers.attention.fla.utils import input_guard
+from sglang.srt.triton_utils import tl, triton
 
 
 @triton.jit(do_not_specialize=["T"])
