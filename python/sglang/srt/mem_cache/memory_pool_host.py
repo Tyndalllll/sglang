@@ -17,6 +17,10 @@ from sglang.jit_kernel.hicache import (
 from sglang.jit_kernel.hicache import (
     transfer_hicache_one_layer as jit_transfer_hicache_one_layer,
 )
+from sglang.srt.distributed import (
+    get_pipeline_model_parallel_world_size,
+    get_tensor_model_parallel_world_size,
+)
 from sglang.srt.mem_cache.memory_pool import (
     KVCache,
     MHATokenToKVPool,
@@ -48,6 +52,44 @@ if _is_npu:
     from sgl_kernel_npu.kvcacheio import TransferDirection, transfer_kv_dim_exchange
 
 logger = logging.getLogger(__name__)
+
+
+def _get_cgroup_memory_limit() -> Optional[int]:
+    """Read the cgroup memory limit (bytes). Returns None if not in a cgroup."""
+    # Try cgroup v2 first, then v1
+    paths = [
+        "/sys/fs/cgroup/memory.max",  # cgroup v2
+        "/sys/fs/cgroup/memory/memory.limit_in_bytes",  # cgroup v1
+    ]
+    for path in paths:
+        try:
+            with open(path, "r") as f:
+                val = f.read().strip()
+                if val == "max":
+                    return None  # no limit set
+                limit = int(val)
+                # Ignore unreasonably large values (effectively unlimited)
+                if limit > 2**62:
+                    return None
+                return limit
+        except (FileNotFoundError, ValueError, PermissionError):
+            continue
+    return None
+
+
+def _get_cgroup_memory_usage() -> int:
+    """Read the current cgroup memory usage (bytes). Returns 0 on failure."""
+    paths = [
+        "/sys/fs/cgroup/memory.current",  # cgroup v2
+        "/sys/fs/cgroup/memory/memory.usage_in_bytes",  # cgroup v1
+    ]
+    for path in paths:
+        try:
+            with open(path, "r") as f:
+                return int(f.read().strip())
+        except (FileNotFoundError, ValueError, PermissionError):
+            continue
+    return 0
 
 
 def synchronized(func):
@@ -175,12 +217,45 @@ class HostKVCache(abc.ABC):
         # preserve at least 10GB for other usage
         ten_gb = 10 * (1024**3)
         available_bytes = host_mem.available - ten_gb
+
+        # Also check cgroup memory limit (relevant in K8s/container environments).
+        # When running under a cgroup, the kernel OOM killer enforces this limit,
+        # and psutil.virtual_memory() may report the host's total memory instead.
+        cgroup_limit = _get_cgroup_memory_limit()
+        if cgroup_limit is not None:
+            cgroup_used = _get_cgroup_memory_usage()
+            cgroup_available = cgroup_limit - cgroup_used - ten_gb
+            if cgroup_available < available_bytes:
+                available_bytes = cgroup_available
+
+        # Estimate total memory needed by all local workers sharing this host memory.
+        # Each worker (TP * PP) allocates host memory independently.
+        # Cap by local device count to handle cross-node parallelism.
+        local_device_count = (
+            max(torch.cuda.device_count(), 1) if torch.cuda.is_available() else 1
+        )
+        total_parallel_size = (
+            get_tensor_model_parallel_world_size()
+            * get_pipeline_model_parallel_world_size()
+        )
+        num_local_workers = min(total_parallel_size, local_device_count)
+
+        total_requested = requested_bytes * num_local_workers
+        if total_requested > available_bytes + requested_bytes:
+            # available_bytes is already partially consumed by earlier workers,
+            # but warn if the total clearly exceeds what's available.
+            logger.warning(
+                f"Total estimated host memory for all {num_local_workers} TP workers: "
+                f"{total_requested / 1e9:.2f} GB, but only {available_bytes / 1e9:.2f} GB "
+                f"available. This may cause OOM kills. Consider reducing --hicache-size or --hicache-ratio."
+            )
+
         if requested_bytes > available_bytes:
             raise ValueError(
                 f"Not enough host memory available. Requesting "
                 f"{requested_bytes / 1e9:.2f} GB but only have "
-                f"{available_bytes / 1e9:.2f} GB free. Please reduce the "
-                f"size of the hierarchical cache."
+                f"{available_bytes / 1e9:.2f} GB free. "
+                f"Please reduce --hicache-size or --hicache-ratio."
             )
         else:
             logger.info(
