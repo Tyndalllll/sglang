@@ -336,11 +336,15 @@ class ModelInfo:
     pipeline_config_cls: Type[PipelineConfig]
 
 
-def _get_diffusers_model_info() -> ModelInfo:
+def _get_diffusers_model_info(model_path: str) -> ModelInfo:
     """
     Get model info for diffusers backend.
 
-    Returns a ModelInfo with DiffusersPipeline and generic configs.
+    Returns a ModelInfo with DiffusersPipeline. Tries to resolve model-specific
+    sampling params and pipeline config so that model-specific defaults (e.g.
+    guidance_scale, num_inference_steps) are preserved even when running through
+    the diffusers backend.  Falls back to generic configs only when no
+    model-specific registration is found.
     """
     from sglang.multimodal_gen.configs.pipeline_configs.diffusers_generic import (
         DiffusersGenericPipelineConfig,
@@ -352,10 +356,33 @@ def _get_diffusers_model_info() -> ModelInfo:
         DiffusersPipeline,
     )
 
+    # Try to resolve model-specific sampling params / pipeline config so that
+    # defaults like guidance_scale, num_inference_steps, negative_prompt match
+    # the native sglang backend.
+    sampling_param_cls = DiffusersGenericSamplingParams
+    pipeline_config_cls = DiffusersGenericPipelineConfig
+    try:
+        config_info = _get_config_info(model_path)
+        if config_info is not None:
+            sampling_param_cls = config_info.sampling_param_cls
+            pipeline_config_cls = config_info.pipeline_config_cls
+            logger.info(
+                "Diffusers backend: using model-specific config '%s' / '%s' for '%s'",
+                sampling_param_cls.__name__,
+                pipeline_config_cls.__name__,
+                model_path,
+            )
+    except Exception:
+        logger.debug(
+            "Could not resolve model-specific config for '%s', "
+            "using generic diffusers defaults.",
+            model_path,
+        )
+
     return ModelInfo(
         pipeline_cls=DiffusersPipeline,
-        sampling_param_cls=DiffusersGenericSamplingParams,
-        pipeline_config_cls=DiffusersGenericPipelineConfig,
+        sampling_param_cls=sampling_param_cls,
+        pipeline_config_cls=pipeline_config_cls,
     )
 
 
