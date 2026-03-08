@@ -289,6 +289,7 @@ class HiCacheController:
         # transfer buffers (CPU<->GPU). We want to allow runtime attach/detach of
         # storage without stopping the whole controller.
         self.storage_stop_event = threading.Event()
+        self.storage_io_blocked = threading.Event()
 
         self.device = self.mem_pool_device.device
         self.layer_num = self.mem_pool_device.layer_num
@@ -354,6 +355,37 @@ class HiCacheController:
 
         self.prefetch_thread.start()
         self.backup_thread.start()
+
+    def set_storage_io_blocked(self, blocked: bool):
+        if blocked:
+            self.storage_io_blocked.set()
+        else:
+            self.storage_io_blocked.clear()
+
+    def is_storage_io_blocked(self) -> bool:
+        return self.storage_io_blocked.is_set()
+
+    def _safe_storage_queue_size(self, name: str) -> int:
+        q = getattr(self, name, None)
+        if q is None:
+            return 0
+        try:
+            return q.qsize()
+        except Exception:
+            return 0
+
+    def count_pending_storage_ops(self) -> int:
+        pending = 0
+        for name in (
+            "backup_queue",
+            "prefetch_queue",
+            "prefetch_buffer",
+            "ack_backup_queue",
+            "prefetch_revoke_queue",
+            "host_mem_release_queue",
+        ):
+            pending += self._safe_storage_queue_size(name)
+        return pending
 
     def _stop_storage_threads(self):
         """Stop storage prefetch/backup threads and drain internal queues.
@@ -486,6 +518,7 @@ class HiCacheController:
 
             # Ensure stop_event is clear before starting threads.
             self.storage_stop_event.clear()
+            self.storage_io_blocked.clear()
             self._start_storage_threads()
         except Exception:
             # Best-effort cleanup for partial init.
@@ -518,11 +551,15 @@ class HiCacheController:
             self.page_set_func = self._generic_page_set
             raise
 
-    def detach_storage_backend(self):
+    def detach_storage_backend(self, force: bool = False) -> bool:
         """Detach (disable) storage backend at runtime.
 
-        Requirement: no in-flight requests. This will stop storage threads and release
-        the backend instance (best-effort close).
+        Args:
+            force: Reserved for compatibility with upper layers. In strict mode,
+                detach still fails if storage threads cannot be joined.
+
+        Returns:
+            True if resources are released cleanly.
         """
         # Idempotent cleanup: even if `enable_storage` is already False,
         # we may still have leftover resources (threads/backend/process group) from a
@@ -570,6 +607,7 @@ class HiCacheController:
         self.page_set_func = self._generic_page_set
         # Now it's safe to clear the stop event for future re-attach.
         self.storage_stop_event.clear()
+        return True
 
     def _generate_storage_config(
         self,
@@ -787,10 +825,13 @@ class HiCacheController:
         new_input_tokens: List[int],
         last_hash: Optional[str] = None,
         prefix_keys: Optional[List[str]] = None,
-    ) -> PrefetchOperation:
+    ) -> Optional[PrefetchOperation]:
         """
         Prefetch KV caches from storage backend to host memory.
         """
+        if self.storage_io_blocked.is_set():
+            return None
+
         operation = PrefetchOperation(
             request_id, host_indices, new_input_tokens, last_hash, prefix_keys
         )
@@ -985,10 +1026,13 @@ class HiCacheController:
         token_ids: List[int],
         hash_value: Optional[List[str]] = None,
         prefix_keys: Optional[List[str]] = None,
-    ) -> int:
+    ) -> Optional[int]:
         """
         Write KV caches from host memory to storage backend.
         """
+        if self.storage_io_blocked.is_set():
+            return None
+
         operation = StorageOperation(
             host_indices, token_ids, hash_value=hash_value, prefix_keys=prefix_keys
         )
