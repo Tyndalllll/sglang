@@ -54,8 +54,9 @@ class TestQwen35FP4(CustomTestCase):
                 "trtllm_mha",
                 "--quantization",
                 "modelopt_fp4",
+                "--enable-flashinfer-allreduce-fusion",
                 "--model-loader-extra-config",
-                '{"enable_multithread_load": true,"num_threads": 64}',
+                '{"enable_multithread_load": true,"num_threads": 6}',
             ],
         )
 
@@ -112,6 +113,7 @@ class TestQwen35FP4MTP(CustomTestCase):
                 "trtllm_mha",
                 "--quantization",
                 "modelopt_fp4",
+                "--enable-flashinfer-allreduce-fusion",
                 "--speculative-algorithm",
                 "NEXTN",
                 "--speculative-num-steps",
@@ -123,7 +125,7 @@ class TestQwen35FP4MTP(CustomTestCase):
                 "--mem-fraction-static",
                 "0.8",
                 "--model-loader-extra-config",
-                '{"enable_multithread_load": true,"num_threads": 64}',
+                '{"enable_multithread_load": true,"num_threads": 6}',
             ],
         )
 
@@ -188,6 +190,7 @@ class TestQwen35FP4MTPV2(CustomTestCase):
                 "trtllm_mha",
                 "--quantization",
                 "modelopt_fp4",
+                "--enable-flashinfer-allreduce-fusion",
                 "--speculative-algorithm",
                 "NEXTN",
                 "--speculative-num-steps",
@@ -199,7 +202,7 @@ class TestQwen35FP4MTPV2(CustomTestCase):
                 "--mem-fraction-static",
                 "0.8",
                 "--model-loader-extra-config",
-                '{"enable_multithread_load": true,"num_threads": 64}',
+                '{"enable_multithread_load": true,"num_threads": 6}',
             ],
         )
 
