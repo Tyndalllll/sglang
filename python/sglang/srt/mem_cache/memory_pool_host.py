@@ -19,6 +19,7 @@ from sglang.jit_kernel.hicache import (
 )
 from sglang.srt.distributed import (
     get_pipeline_model_parallel_world_size,
+    get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
 )
 from sglang.srt.mem_cache.memory_pool import (
@@ -230,7 +231,9 @@ class HostKVCache(abc.ABC):
 
         # Estimate total memory needed by all local workers sharing this host memory.
         # Each worker (TP * PP) allocates host memory independently.
-        # Cap by local device count to handle cross-node parallelism.
+        # This is a best-effort warning only — the estimate may be inaccurate due
+        # to worker startup timing. If OOM does occur, wait_for_scheduler_processes_ready
+        # will detect the SIGKILL and report a clear error.
         local_device_count = (
             max(torch.cuda.device_count(), 1) if torch.cuda.is_available() else 1
         )
@@ -239,16 +242,19 @@ class HostKVCache(abc.ABC):
             * get_pipeline_model_parallel_world_size()
         )
         num_local_workers = min(total_parallel_size, local_device_count)
-
         total_requested = requested_bytes * num_local_workers
-        if total_requested > available_bytes + requested_bytes:
-            # available_bytes is already partially consumed by earlier workers,
-            # but warn if the total clearly exceeds what's available.
-            logger.warning(
-                f"Total estimated host memory for all {num_local_workers} TP workers: "
-                f"{total_requested / 1e9:.2f} GB, but only {available_bytes / 1e9:.2f} GB "
-                f"available. This may cause OOM kills. Consider reducing --hicache-size or --hicache-ratio."
-            )
+
+        if total_requested > available_bytes:
+            # Only warn from rank 0 to avoid repetitive log spam across workers.
+            if get_tensor_model_parallel_rank() == 0:
+                logger.warning(
+                    f"Total estimated host memory for all {num_local_workers} workers: "
+                    f"{total_requested / 1e9:.2f} GB ({num_local_workers} x "
+                    f"{requested_bytes / 1e9:.2f} GB), but only "
+                    f"{available_bytes / 1e9:.2f} GB available. "
+                    f"This may cause OOM kills. Consider reducing "
+                    f"--hicache-size or --hicache-ratio."
+                )
 
         if requested_bytes > available_bytes:
             raise ValueError(
@@ -259,7 +265,8 @@ class HostKVCache(abc.ABC):
             )
         else:
             logger.info(
-                f"Allocating {requested_bytes / 1e9:.2f} GB host memory for hierarchical KV cache."
+                f"Allocating {requested_bytes / 1e9:.2f} GB host memory for "
+                f"hierarchical KV cache."
             )
 
         self.kv_buffer = self.init_kv_buffer()
