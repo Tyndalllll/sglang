@@ -71,6 +71,7 @@ class HiCacheStorage(ABC):
     """
 
     # todo, the page size of storage backend does not have to be the same as the same as host memory pool
+    _NSA_INDEXER_SUFFIX = "__nsa_idx"
 
     def register_mem_pool_host(self, mem_pool_host: HostKVCache):
         self.mem_pool_host = mem_pool_host
@@ -185,7 +186,6 @@ class HiCacheStorage(ABC):
 
 
 class HiCacheFile(HiCacheStorage):
-
     def __init__(
         self, storage_config: HiCacheStorageConfig, file_path: str = "/tmp/hicache"
     ):
@@ -273,6 +273,41 @@ class HiCacheFile(HiCacheStorage):
             if not self.set(key, value):
                 return False
         return True
+
+    def batch_get_extra(
+        self,
+        keys: List[str],
+        buffers: List[torch.Tensor],
+        extra_info: Optional[HiCacheStorageExtraInfo] = None,
+    ) -> List[bool]:
+        results = []
+        for key, buffer in zip(keys, buffers):
+            extra_key = f"{key}{self._NSA_INDEXER_SUFFIX}"
+            results.append(self.get(extra_key, target_location=buffer) is not None)
+        return results
+
+    def batch_set_extra(
+        self,
+        keys: List[str],
+        buffers: List[torch.Tensor],
+        extra_info: Optional[HiCacheStorageExtraInfo] = None,
+    ) -> List[bool]:
+        results = []
+        for key, buffer in zip(keys, buffers):
+            extra_key = f"{key}{self._NSA_INDEXER_SUFFIX}"
+            results.append(self.set(extra_key, value=buffer))
+        return results
+
+    def batch_exists_extra(
+        self,
+        keys: List[str],
+        extra_info: Optional[HiCacheStorageExtraInfo] = None,
+    ) -> int:
+        for i, key in enumerate(keys):
+            extra_key = f"{key}{self._NSA_INDEXER_SUFFIX}"
+            if not self.exists(extra_key):
+                return i
+        return len(keys)
 
     def exists(self, key: str) -> bool:
         key = self._get_suffixed_key(key)
