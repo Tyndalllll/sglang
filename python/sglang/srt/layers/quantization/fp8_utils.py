@@ -56,9 +56,15 @@ _use_aiter = get_bool_env_var("SGLANG_USE_AITER") and _is_hip
 if _use_aiter:
     import aiter
 
-    # from aiter import gemm_a8w8_blockscale, gemm_a8w8_bpreshuffle, get_hip_quant
-    from aiter import gemm_a8w8_bpreshuffle, get_hip_quant
-    from aiter.ops.triton.gemm_a8w8_blockscale import gemm_a8w8_blockscale
+    _use_ck_gemm = get_bool_env_var("SGLANG_AITER_CK_GEMM_FP8_BACKEND")
+
+    if _use_ck_gemm:
+        from aiter import gemm_a8w8_blockscale, gemm_a8w8_bpreshuffle, get_hip_quant
+        logger.info("Using CK (Composable Kernel) GEMM backend for FP8 blockscale")
+    else:
+        from aiter import gemm_a8w8_bpreshuffle, get_hip_quant
+        from aiter.ops.triton.gemm_a8w8_blockscale import gemm_a8w8_blockscale
+        logger.info("Using Triton GEMM backend for FP8 blockscale (default)")
 
     aiter_per1x128_quant = get_hip_quant(aiter.QuantType.per_1x128)
 
