@@ -31,18 +31,30 @@ try:
         flash_attn_varlen_func,
         get_mla_metadata_info_v1,
         get_mla_metadata_v1,
-        get_ps_metadata_info_v1,
-        get_ps_metadata_v1,
         mha_batch_prefill_func,
-        mla_prefill_ps_asm_fwd,
         mla_reduce_v1,
         paged_attention_ragged,
     )
     from aiter.mla import mla_decode_fwd, mla_prefill_fwd
+
 except ImportError:
     print(
         "aiter is AMD specific kernel library. Please make sure aiter is installed on your AMD device."
     )
+
+try:
+    from aiter import (
+        get_ps_metadata_info_v1,
+        get_ps_metadata_v1,
+        mla_prefill_ps_asm_fwd,
+    )
+except ImportError:
+    logging.warning(
+        "Aiter: get_ps_metadata_info_v1, get_ps_metadata_v1, mla_prefill_ps_asm_fwd not found"
+    )
+    get_ps_metadata_info_v1 = None
+    get_ps_metadata_v1 = None
+    mla_prefill_ps_asm_fwd = None
 
 from sglang.srt.configs.model_config import AttentionArch
 from sglang.srt.layers.attention.utils import pad_sequence_with_mask
@@ -80,7 +92,9 @@ class ForwardMetadata:
     qo_indptr: torch.Tensor
     kv_last_page_len: torch.Tensor
     max_q_len: int
-    max_kv_len: Optional[int]
+    max_kv_len: Optional[
+        int
+    ]  # total KV pages from kv_indptr[-1]; required by aiter attention for speculative decoding paths
     work_metadata: Optional[torch.Tensor] = None
     work_info_set: Optional[torch.Tensor] = None
     work_indptr: Optional[torch.Tensor] = None
@@ -149,6 +163,18 @@ class AiterAttnBackend(AttentionBackend):
                 -1
             ]
 
+        if (
+            not self.use_mla
+            and self.num_draft_tokens is not None
+            and self.num_draft_tokens > 0
+        ):
+            logger.warning(
+                "Aiter backend: Non-MLA model with speculative decoding detected. "
+                "Using triton extend_attention_fwd kernel for speculative decoding "
+                "attention (TARGET_VERIFY/DRAFT_EXTEND) as mha_batch_prefill_func "
+                "does not support custom tree masks required for speculative decoding."
+            )
+
         # Parse constants
         self.max_context_len = model_runner.model_config.context_len
         self.skip_prefill = skip_prefill
@@ -196,6 +222,10 @@ class AiterAttnBackend(AttentionBackend):
                 + 2 * (max_bs * self.num_head * self.max_num_partitions) * 4,
                 dtype=torch.uint8,
                 device=self.device,
+            )
+            # mask_indptr buffer for non-MLA speculative decoding (custom mask support)
+            self.mask_indptr = torch.zeros(
+                (max_bs + 1,), dtype=torch.int64, device=model_runner.device
             )
 
         self.scale = float(1.0 / (self.head_dim**0.5))
@@ -599,10 +629,11 @@ class AiterAttnBackend(AttentionBackend):
                     qo_indptr,
                     None,
                     draft_max_extend_len,
-                    None,
+                    kv_indptr[-1].item(),
                     custom_mask=custom_mask,
                     mask_indptr=None,
                     max_extend_len=draft_max_extend_len,
+                    run_graph=False,
                 )
         elif forward_batch.forward_mode.is_target_verify():
             if self.use_mla:
@@ -673,7 +704,7 @@ class AiterAttnBackend(AttentionBackend):
                     # self.mla_indices_updater_prefill.kv_last_page_len,
                     self.kv_last_page_len[:bs],
                     draft_num,
-                    None,
+                    kv_indptr[-1].item(),
                     work_metadata=work_metadata,
                     work_info_set=work_info_set,
                     work_indptr=work_indptr,
@@ -724,10 +755,11 @@ class AiterAttnBackend(AttentionBackend):
                     qo_indptr,
                     None,
                     draft_num,
-                    None,
+                    kv_indptr[-1].item(),
                     custom_mask=custom_mask,
                     mask_indptr=mask_indptr,
                     max_extend_len=draft_num,
+                    run_graph=False,
                 )
         else:
             prefix_lens = forward_batch.extend_prefix_lens
@@ -1040,9 +1072,14 @@ class AiterAttnBackend(AttentionBackend):
                     num_kv_splits=num_kv_splits,
                 )
             else:
+                # Non-MLA target_verify cuda graph: use triton extend kernel metadata
+                draft_num = self.num_draft_tokens
                 custom_mask = self.cuda_graph_custom_mask
-                custom_mask[: spec_info.custom_mask.shape[0]] = spec_info.custom_mask
-                seq_mask_len = max_q_len * (seq_lens + max_q_len)
+                if spec_info is not None and spec_info.custom_mask is not None:
+                    custom_mask[: spec_info.custom_mask.shape[0]] = (
+                        spec_info.custom_mask
+                    )
+                seq_mask_len = draft_num * (seq_lens + draft_num)
                 mask_indptr = self.mask_indptr
                 mask_indptr[1 : bs + 1] = torch.cumsum(seq_mask_len[:bs], dim=0)
                 mask_indptr = mask_indptr[: bs + 1]
@@ -1136,7 +1173,7 @@ class AiterAttnBackend(AttentionBackend):
                     qo_indptr,
                     None,
                     num_tokens_per_bs,
-                    None,
+                    kv_indptr[-1].item(),
                     custom_mask=None,
                     mask_indptr=None,
                     max_extend_len=num_tokens_per_bs,
@@ -1267,6 +1304,19 @@ class AiterAttnBackend(AttentionBackend):
                 kv_indices,
                 self.req_to_token.stride(0),
             )
+            if not self.use_mla:
+                # Non-MLA: update custom_mask and mask_indptr for triton extend kernel
+                custom_mask = self.cuda_graph_custom_mask
+                if spec_info is not None and spec_info.custom_mask is not None:
+                    custom_mask[: spec_info.custom_mask.shape[0]] = (
+                        spec_info.custom_mask
+                    )
+                seq_mask_len = self.num_draft_tokens * (
+                    seq_lens + self.num_draft_tokens
+                )
+                mask_indptr = self.mask_indptr[: bs + 1]
+                mask_indptr[1 : bs + 1] = torch.cumsum(seq_mask_len, dim=0)
+
             kv_last_page_len = self.cuda_graph_kv_last_page_len[:bs]
             max_q_len = self.num_draft_tokens
 
@@ -1400,7 +1450,7 @@ class AiterAttnBackend(AttentionBackend):
             )
 
         else:
-            raise ValueError("Invalid forward mode")
+            raise ValueError(f"Invalid mode: {forward_mode=}")
 
     def get_cuda_graph_seq_len_fill_value(self):
         return 1
@@ -1740,11 +1790,11 @@ class AiterAttnBackend(AttentionBackend):
                     f"Invalid forward mode for MLA prefill: {forward_batch.forward_mode=}"
                 )
         else:
-            if (
-                forward_batch.forward_mode.is_target_verify()
-                or forward_batch.forward_mode.is_draft_extend()
-            ):
-                # Use triton extend kernel which supports custom masks and causal masking
+            # Non-MLA path
+            if self.forward_metadata.custom_mask is not None:
+                # Speculative decoding path (TARGET_VERIFY / DRAFT_EXTEND):
+                # Use extend_attention_fwd which supports custom tree masks.
+                # mha_batch_prefill_func does not support custom masks.
                 if layer.qk_head_dim != layer.v_head_dim:
                     o = q.new_empty(
                         (q.shape[0], layer.tp_q_head_num * layer.v_head_dim)
@@ -1752,10 +1802,11 @@ class AiterAttnBackend(AttentionBackend):
                 else:
                     o = torch.empty_like(q)
 
+                # Note: KV cache save already happened at the top of forward_extend
                 self.extend_attention_fwd(
-                    q.view(-1, layer.tp_q_head_num, layer.qk_head_dim),
-                    k.contiguous(),
-                    v.contiguous(),
+                    q.contiguous().view(-1, layer.tp_q_head_num, layer.qk_head_dim),
+                    k.contiguous().view(-1, layer.tp_k_head_num, layer.qk_head_dim),
+                    v.contiguous().view(-1, layer.tp_v_head_num, layer.v_head_dim),
                     o.view(-1, layer.tp_q_head_num, layer.v_head_dim),
                     forward_batch.token_to_kv_pool.get_key_buffer(layer.layer_id),
                     forward_batch.token_to_kv_pool.get_value_buffer(layer.layer_id),
@@ -1765,49 +1816,54 @@ class AiterAttnBackend(AttentionBackend):
                     self.forward_metadata.custom_mask,
                     True,  # causal
                     self.forward_metadata.mask_indptr,
-                    self.forward_metadata.max_extend_len,
+                    self.forward_metadata.max_extend_len
+                    or self.forward_metadata.max_q_len,
                     1.0,  # k_scale
                     1.0,  # v_scale
                     layer.scaling,
                     logit_cap=layer.logit_cap,
                 )
-                return o.view(-1, layer.tp_q_head_num * layer.v_head_dim)
+                return o
+            else:
+                # Regular extend path: use mha_batch_prefill_func
+                k_cache, v_cache = forward_batch.token_to_kv_pool.get_kv_buffer(
+                    layer.layer_id
+                )
 
-            k_cache, v_cache = forward_batch.token_to_kv_pool.get_kv_buffer(
-                layer.layer_id
-            )
+                bs0 = forward_batch.batch_size + 1
 
-            bs0 = forward_batch.batch_size + 1
+                # TODO kkhuang-amd need to remove it when mha_batch_prefill_func support fp8-kv
+                if self.kv_cache_dtype == fp8_dtype:
+                    dtype = q.dtype
+                    k_cache = k_cache.to(dtype)
+                    v_cache = v_cache.to(dtype)
 
-            # TODO kkhuang-amd need to remove it when mha_batch_prefill_func support fp8-kv
-            if self.kv_cache_dtype == fp8_dtype:
-                dtype = q.dtype
-                k_cache = k_cache.to(dtype)
-                v_cache = v_cache.to(dtype)
+                window_size = (-1, -1)
+                if (
+                    layer.sliding_window_size is not None
+                    and layer.sliding_window_size > -1
+                ):
+                    window_size = (layer.sliding_window_size, -1)
 
-            window_size = (-1, -1)
-            if layer.sliding_window_size is not None and layer.sliding_window_size > -1:
-                window_size = (layer.sliding_window_size, -1)
+                o = mha_batch_prefill_func(
+                    q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
+                    k_cache,
+                    v_cache,
+                    self.qo_indptr[:bs0],
+                    self.forward_metadata.kv_indptr[:bs0],
+                    self.forward_metadata.kv_indices,
+                    self.forward_metadata.max_q_len,
+                    self.forward_metadata.max_kv_len,
+                    causal=True,
+                    logits_soft_cap=self.logits_soft_cap,
+                    alibi_slopes=None,
+                    return_lse=False,
+                    return_attn_probs=False,
+                    window_size=window_size,
+                    sink_ptr=sinks,
+                )
 
-            o = mha_batch_prefill_func(
-                q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
-                k_cache,
-                v_cache,
-                self.qo_indptr[:bs0],
-                self.forward_metadata.kv_indptr[:bs0],
-                self.forward_metadata.kv_indices,
-                self.forward_metadata.max_q_len,
-                self.forward_metadata.max_kv_len,
-                causal=True,
-                logits_soft_cap=self.logits_soft_cap,
-                alibi_slopes=None,
-                return_lse=False,
-                return_attn_probs=False,
-                window_size=window_size,
-                sink_ptr=sinks,
-            )
-
-            return o.view(-1, layer.tp_q_head_num * layer.head_dim)
+                return o.view(-1, layer.tp_q_head_num * layer.head_dim)
 
     def forward_decode(
         self,
