@@ -120,11 +120,26 @@ class CompressedTensorsW8A8Fp8MoE(CompressedTensorsMoEScheme):
                     f"weight quantization block_k = {block_k}."
                 )
 
+        w13_processed = 2 * intermediate_size_per_partition
+        w2_processed = intermediate_size_per_partition
+        if _use_aiter:
+            from sglang.srt.layers.moe.fused_moe_triton.fused_moe import (
+                padding_size,  # Avoid circular import
+            )
+
+            align_aiter = (
+                lambda n: ((n + padding_size - 1) // padding_size) * padding_size
+            )
+            if w2_processed % padding_size:
+                w2_processed = align_aiter(w2_processed)
+                # up proj + gate fusion : 2x
+                w13_processed = w2_processed * 2
+
         # WEIGHTS
         w13_weight = torch.nn.Parameter(
             torch.empty(
                 num_experts,
-                2 * intermediate_size_per_partition,
+                w13_processed,
                 hidden_size,
                 dtype=params_dtype,
             ),
@@ -137,7 +152,7 @@ class CompressedTensorsW8A8Fp8MoE(CompressedTensorsMoEScheme):
             torch.empty(
                 num_experts,
                 hidden_size,
-                intermediate_size_per_partition,
+                w2_processed,
                 dtype=params_dtype,
             ),
             requires_grad=False,
@@ -161,7 +176,7 @@ class CompressedTensorsW8A8Fp8MoE(CompressedTensorsMoEScheme):
             w13_weight_scale = torch.nn.Parameter(
                 torch.ones(
                     num_experts,
-                    2 * intermediate_size_per_partition,
+                    w13_processed,
                     1,
                     dtype=torch.float32,
                 ),
