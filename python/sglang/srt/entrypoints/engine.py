@@ -46,6 +46,7 @@ import torch
 import uvloop
 import zmq
 
+from sglang.srt.distributed.utils import StatelessProcessGroup
 from sglang.srt.elastic_ep.expert_backup_manager import run_expert_backup_manager
 from sglang.srt.entrypoints.EngineBase import EngineBase
 from sglang.srt.managers.data_parallel_controller import (
@@ -638,6 +639,13 @@ class Engine(EngineBase):
             # so they can just wait here.
             scheduler_init_result.wait_for_ready()
 
+            if server_args.nnodes > 1:
+                scheduler_init_result.scheduler_infos[:] = (
+                    _sync_scheduler_infos_across_nodes(
+                        server_args, scheduler_init_result.scheduler_infos
+                    )
+                )
+
             if os.getenv("SGLANG_BLOCK_NONZERO_RANK_CHILDREN") == "0":
                 # When using `Engine` as a Python API, we don't want to block here.
                 return (
@@ -686,6 +694,13 @@ class Engine(EngineBase):
         tokenizer_manager.max_req_input_len = scheduler_init_result.scheduler_infos[0][
             "max_req_input_len"
         ]
+
+        if server_args.nnodes > 1:
+            scheduler_init_result.scheduler_infos[:] = (
+                _sync_scheduler_infos_across_nodes(
+                    server_args, scheduler_init_result.scheduler_infos
+                )
+            )
 
         return (
             tokenizer_manager,
@@ -1155,7 +1170,7 @@ def _wait_for_scheduler_ready(
     scheduler_pipe_readers: List,
     scheduler_procs: List,
 ) -> List[Dict]:
-    """Wait for the model to finish loading and return scheduler infos."""
+    """Wait for the model to finish loading and return flattened scheduler infos."""
     scheduler_infos = []
     for i in range(len(scheduler_pipe_readers)):
         try:
@@ -1172,8 +1187,56 @@ def _wait_for_scheduler_ready(
             raise RuntimeError(
                 "Initialization failed. Please see the error messages above."
             )
-        scheduler_infos.append(data)
+
+        if "_dp_scheduler_infos" in data:
+            scheduler_infos.extend(data["_dp_scheduler_infos"])
+        else:
+            scheduler_infos.append(data)
     return scheduler_infos
+
+
+def _sync_scheduler_infos_across_nodes(
+    server_args: ServerArgs,
+    local_scheduler_infos: List[Dict],
+) -> List[Dict]:
+    """Sync scheduler_infos across nodes via StatelessProcessGroup all_gather."""
+    METADATA_SYNC_PORT_OFFSET = 10000
+    SYNC_TIMEOUT_SECONDS = 900  # 15 minutes for slow node startup
+    dist_host, dist_port = server_args.dist_init_addr.rsplit(":", 1)
+    sync_port = int(dist_port) + METADATA_SYNC_PORT_OFFSET
+
+    logger.info(
+        f"Syncing scheduler_infos across {server_args.nnodes} nodes "
+        f"(node_rank={server_args.node_rank}, local_ranks={len(local_scheduler_infos)})"
+    )
+
+    try:
+        pg = StatelessProcessGroup.create(
+            host=dist_host,
+            port=sync_port,
+            rank=server_args.node_rank,
+            world_size=server_args.nnodes,
+            timeout_seconds=SYNC_TIMEOUT_SECONDS,
+        )
+
+        all_node_infos = pg.all_gather_obj(local_scheduler_infos)
+
+        merged_scheduler_infos = []
+        for node_infos in all_node_infos:
+            if node_infos:
+                merged_scheduler_infos.extend(node_infos)
+
+        logger.info(
+            f"Scheduler info sync complete: {len(merged_scheduler_infos)} total ranks"
+        )
+        return merged_scheduler_infos
+
+    except Exception as e:
+        logger.error(
+            f"Failed to sync scheduler_infos across nodes: {e}. "
+            f"Only local ranks will be available."
+        )
+        return local_scheduler_infos
 
 
 def _calculate_rank_ranges(
