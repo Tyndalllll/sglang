@@ -197,6 +197,8 @@ class StorageOperation:
         last_hash: Optional[str] = None,
         hash_value: Optional[List[str]] = None,
         prefix_keys: Optional[List[str]] = None,
+        priority: int = 0,
+        extra_key: Optional[str] = None,
     ):
         self.host_indices = host_indices
         self.token_ids = token_ids
@@ -204,12 +206,26 @@ class StorageOperation:
         self.completed_tokens = 0
         self.hash_value = hash_value if hash_value is not None else []
         self.prefix_keys = prefix_keys
+        self.priority = priority
+        if extra_key is None and hasattr(token_ids, "extra_key"):
+            extra_key = token_ids.extra_key
+        self.extra_key = extra_key
 
         self.id = StorageOperation.counter
         StorageOperation.counter += 1
 
     def __lt__(self, other: "StorageOperation"):
         return self.id < other.id
+
+
+class WarmupResult(NamedTuple):
+    """A single warmup entry loaded from storage, ready for tree insertion."""
+
+    token_ids: list
+    hash_chain: list
+    host_indices: torch.Tensor
+    priority: int
+    extra_key: Optional[str]
 
 
 class PrefetchOperation(StorageOperation):
@@ -279,6 +295,12 @@ class HiCacheController:
         self.storage_backend_type = None
         self.pp_rank = pp_rank
         self.pp_size = pp_size
+
+        # Warmup lifecycle state (centralized here, not in cache classes).
+        self._warmup_queue = Queue()
+        self._warmup_done = True
+        self._warmup_thread = None
+        self._warmup_stop_event = threading.Event()
 
         # Default storage page IO functions (may be overridden by attach).
         self.page_get_func = self._generic_page_get
@@ -588,10 +610,23 @@ class HiCacheController:
             self.tp_size = get_tensor_model_parallel_world_size()
             self.dp_rank = 0
 
+        # Normalize and validate backend extra config to avoid runtime crashes when
+        # attach path passes None or non-dict payloads.
+        backend_extra_config = storage_backend_extra_config
+        if backend_extra_config is None:
+            backend_extra_config = {}
+        if not isinstance(backend_extra_config, dict):
+            raise ValueError(
+                "storage_backend_extra_config must be a dict when provided, "
+                f"got {type(backend_extra_config).__name__}"
+            )
+        # Do not mutate caller-owned config.
+        backend_extra_config = dict(backend_extra_config)
+
         # Currently, NPUMLATokenToKVPool is the subclass of MLATokenToKVPool.
         is_mla_backend = isinstance(self.mem_pool_device, MLATokenToKVPool)
         # Least Common Multiple among heterogeneous tp size
-        tp_lcm_size = storage_backend_extra_config.pop("tp_lcm_size", None)
+        tp_lcm_size = backend_extra_config.pop("tp_lcm_size", None)
         should_split_heads = False
 
         if tp_lcm_size:
@@ -614,10 +649,63 @@ class HiCacheController:
             model_name=model_name,
             tp_lcm_size=tp_lcm_size,
             should_split_heads=should_split_heads,
-            extra_config=storage_backend_extra_config,
+            extra_config=backend_extra_config,
+        )
+
+    def stop_warmup(self, timeout: float = 5.0) -> bool:
+        """Stop warmup thread, drain queue, free leaked host indices."""
+        self._warmup_stop_event.set()
+        if self._warmup_thread is not None and self._warmup_thread.is_alive():
+            self._warmup_thread.join(timeout=timeout)
+            if self._warmup_thread.is_alive():
+                return False
+        # Drain remaining items, freeing host indices to avoid leaks.
+        while not self._warmup_queue.empty():
+            try:
+                item = self._warmup_queue.get_nowait()
+            except Empty:
+                break
+            if item is not None:
+                self.mem_pool_host.free(item.host_indices)
+        self._warmup_done = True
+        self._warmup_thread = None
+        return True
+
+    def drain_warmup(self) -> tuple:
+        """Non-blocking drain of warmup results. Returns (list[WarmupResult], is_done)."""
+        results = []
+        if self._warmup_done:
+            return results, True
+        while True:
+            try:
+                item = self._warmup_queue.get_nowait()
+            except Empty:
+                break
+            if item is None:
+                self._warmup_done = True
+                self._warmup_thread = None
+                logger.info("HiCache warmup completed.")
+                break
+            results.append(item)
+        return results, self._warmup_done
+
+    def _record_warmup_metadata(self, operation):
+        """Record warmup metadata for a completed backup operation."""
+        if operation.completed_tokens <= 0:
+            return
+        completed_pages = operation.completed_tokens // self.page_size
+        warmup_info = HiCacheStorageExtraInfo()
+        warmup_info.extra_info = {
+            "priority": operation.priority,
+            "token_ids": list(operation.token_ids[: operation.completed_tokens]),
+            "extra_key": operation.extra_key,
+        }
+        self.storage_backend.record_warmup_metadata(
+            operation.hash_value[:completed_pages], warmup_info
         )
 
     def reset(self):
+        self.stop_warmup()
         self.stop_event.set()
         self.storage_stop_event.set()
 
@@ -985,12 +1073,19 @@ class HiCacheController:
         token_ids: List[int],
         hash_value: Optional[List[str]] = None,
         prefix_keys: Optional[List[str]] = None,
+        priority: int = 0,
+        extra_key: Optional[str] = None,
     ) -> int:
         """
         Write KV caches from host memory to storage backend.
         """
         operation = StorageOperation(
-            host_indices, token_ids, hash_value=hash_value, prefix_keys=prefix_keys
+            host_indices,
+            token_ids,
+            hash_value=hash_value,
+            prefix_keys=prefix_keys,
+            priority=priority,
+            extra_key=extra_key,
         )
         self.backup_queue.put(operation)
         return operation.id
@@ -1010,15 +1105,12 @@ class HiCacheController:
 
     # Backup batch by batch
     def _page_backup(self, operation):
-        # Backup batch by batch
         prefix_keys = operation.prefix_keys
         for i in range(0, len(operation.hash_value), self.storage_batch_size):
             batch_hashes = operation.hash_value[i : i + self.storage_batch_size]
             batch_host_indices = operation.host_indices[
                 i * self.page_size : (i + len(batch_hashes)) * self.page_size
             ]
-            # Set one batch token, and record if success.
-            # todo: allow partial success
             extra_info = HiCacheStorageExtraInfo(prefix_keys=prefix_keys)
             success = self.page_set_func(batch_hashes, batch_host_indices, extra_info)
             if not success:
@@ -1043,7 +1135,217 @@ class HiCacheController:
 
                 if not self.backup_skip:
                     self._page_backup(operation)
+                    self._record_warmup_metadata(operation)
                 self.ack_backup_queue.put(operation)
 
             except Empty:
                 continue
+
+    def _warmup_load_pages(self, hash_chain, host_indices):
+        """Load pages from storage into host memory. Returns count of consecutive successes."""
+        # Try v1 interface first (zero-copy path for advanced backends)
+        results = self.storage_backend.batch_get_v1(hash_chain, host_indices)
+        if results is not None:
+            success_count = 0
+            for r in results:
+                if not r:
+                    break
+                success_count += 1
+            return success_count
+
+        # Fall back to legacy batch_get interface (e.g., HiCacheFile)
+        dummy_pages = [
+            self.mem_pool_host.get_dummy_flat_data_page() for _ in hash_chain
+        ]
+        page_data = self.storage_backend.batch_get(hash_chain, dummy_pages)
+        if page_data is None:
+            return 0
+        success_count = 0
+        for i in range(len(hash_chain)):
+            if page_data[i] is None:
+                break
+            self.mem_pool_host.set_from_flat_data_page(
+                host_indices[i * self.page_size],
+                page_data[i],
+            )
+            success_count += 1
+        return success_count
+
+    # Warmup stops after this many seconds regardless of progress.
+    _WARMUP_TIMEOUT_SECONDS = 300
+
+    def start_warmup(self, warmup_ratio, tp_group=None):
+        """Start background warmup thread.
+
+        Args:
+            warmup_ratio: GPU KV usage threshold in [0, 1). Warmup continues
+                while GPU usage < warmup_ratio. Also used as host memory budget
+                ratio (warmup_ratio * host_pool_size).
+            tp_group: Optional separate TP group for warmup sync.
+        """
+        if warmup_ratio <= 0:
+            return
+        max_tokens = int(self.mem_pool_host.size * warmup_ratio)
+        if max_tokens <= 0:
+            return
+
+        logger.info(
+            "Starting HiCache warmup (budget=%d tokens, gpu_threshold=%.0f%%)",
+            max_tokens,
+            warmup_ratio * 100,
+        )
+        self._warmup_queue = Queue()
+        self._warmup_done = False
+        self._warmup_stop_event.clear()
+        self._warmup_thread = threading.Thread(
+            target=self._warmup_thread_func,
+            args=(
+                max_tokens,
+                self._warmup_queue,
+                tp_group,
+                self._warmup_stop_event,
+                warmup_ratio,
+            ),
+            daemon=True,
+        )
+        self._warmup_thread.start()
+
+    def _warmup_sync_value(self, tp_group, value: int) -> int:
+        """All-reduce a scalar across the warmup TP group (MIN). Returns synced value."""
+        if tp_group is None:
+            return value
+        t = torch.tensor([value], dtype=torch.int64, device="cpu")
+        torch.distributed.all_reduce(
+            t, op=torch.distributed.ReduceOp.MIN, group=tp_group
+        )
+        return int(t.item())
+
+    def _gpu_kv_usage(self) -> float:
+        """Return current GPU KV cache usage ratio in [0, 1]."""
+        alloc = self.mem_pool_device_allocator
+        total = alloc.size
+        if total <= 0:
+            return 0.0
+        return 1.0 - alloc.available_size() / total
+
+    def _warmup_thread_func(
+        self, max_tokens, result_queue, tp_group, warmup_stop_event, warmup_ratio
+    ):
+        """Background thread: query storage, load entries, push to result_queue.
+
+        TP safety: All ranks must iterate through the same entries and enter
+        every all_reduce together.  We use -1 as a "stop" sentinel through
+        MIN-reduce so that if *any* rank cannot continue, all ranks stop.
+        """
+        deadline = time.monotonic() + self._WARMUP_TIMEOUT_SECONDS
+        try:
+            entries = self.storage_backend.list_warmup_entries(max_tokens)
+            if not entries:
+                logger.info("Warmup: no entries available from storage.")
+                return
+
+            loaded_tokens = 0
+            for entry in entries:
+                host_indices = None
+                hash_chain = None
+
+                # --- Determine local status (cannot diverge before all_reduce) ---
+                should_stop = (
+                    (warmup_stop_event is not None and warmup_stop_event.is_set())
+                    or loaded_tokens >= max_tokens
+                    or self.storage_stop_event.is_set()
+                    or time.monotonic() >= deadline
+                    or self._gpu_kv_usage() >= warmup_ratio
+                )
+                local_hit = 0
+                if not should_stop:
+                    alloc_len = min(entry.num_tokens, max_tokens - loaded_tokens)
+                    alloc_len = (alloc_len // self.page_size) * self.page_size
+                    if alloc_len > 0:
+                        host_indices = self.mem_pool_host.alloc(alloc_len)
+                        if host_indices is not None:
+                            hash_chain = entry.hash_chain[: alloc_len // self.page_size]
+                            local_hit = self.storage_backend.batch_exists(hash_chain)
+                        else:
+                            should_stop = True
+
+                # --- TP sync 1: hit count (all ranks must enter) ---
+                sync_val = -1 if should_stop else local_hit
+                try:
+                    sync_val = self._warmup_sync_value(tp_group, sync_val)
+                except Exception:
+                    logger.warning("Warmup: TP sync failed; aborting.", exc_info=True)
+                    if host_indices is not None:
+                        self.mem_pool_host.free(host_indices)
+                    break
+
+                if sync_val < 0:
+                    if host_indices is not None:
+                        self.mem_pool_host.free(host_indices)
+                    break
+
+                hit_count = sync_val
+                if hit_count == 0:
+                    if host_indices is not None:
+                        self.mem_pool_host.free(host_indices)
+                    continue
+
+                # --- Trim allocation to actual hits ---
+                actual_tokens = hit_count * self.page_size
+                if actual_tokens < len(host_indices):
+                    self.mem_pool_host.free(host_indices[actual_tokens:])
+                    host_indices = host_indices[:actual_tokens]
+                hash_chain = hash_chain[:hit_count]
+
+                # --- Load KV data from storage (exception-safe) ---
+                try:
+                    success_count = self._warmup_load_pages(hash_chain, host_indices)
+                except Exception:
+                    logger.exception("Warmup: failed to load pages from storage.")
+                    success_count = 0
+
+                # --- TP sync 2: success count (all ranks must enter) ---
+                try:
+                    success_count = self._warmup_sync_value(tp_group, success_count)
+                except Exception:
+                    logger.warning(
+                        "Warmup: TP sync failed after load; aborting.", exc_info=True
+                    )
+                    self.mem_pool_host.free(host_indices)
+                    break
+
+                if success_count == 0:
+                    self.mem_pool_host.free(host_indices)
+                    continue
+
+                # --- Trim to successfully loaded portion ---
+                final_tokens = success_count * self.page_size
+                if final_tokens < actual_tokens:
+                    self.mem_pool_host.free(host_indices[final_tokens:])
+                    host_indices = host_indices[:final_tokens]
+                    hash_chain = hash_chain[:success_count]
+
+                result_queue.put(
+                    WarmupResult(
+                        token_ids=entry.token_ids[:final_tokens],
+                        hash_chain=hash_chain,
+                        host_indices=host_indices,
+                        priority=entry.priority,
+                        extra_key=entry.extra_key,
+                    )
+                )
+                loaded_tokens += final_tokens
+
+            logger.info("Warmup: loaded %d tokens from storage.", loaded_tokens)
+        except Exception:
+            logger.exception("Warmup thread failed.")
+        finally:
+            if tp_group is not None:
+                try:
+                    torch.distributed.destroy_process_group(tp_group)
+                except Exception:
+                    logger.debug(
+                        "Warmup: failed to destroy warmup TP group.",
+                        exc_info=True,
+                    )
+            result_queue.put(None)  # Sentinel: warmup done

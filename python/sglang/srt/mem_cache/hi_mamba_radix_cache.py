@@ -84,19 +84,11 @@ class HiMambaRadixCache(MambaRadixCache):
             else torch.distributed.get_world_size(group=self.tp_group)
         )
 
-        self.enable_storage = server_args.hicache_storage_backend is not None
-        self.enable_storage_metrics = self.enable_storage and params.enable_metrics
         self.extra_metric_labels = server_args.extra_metric_labels
 
-        (
-            extra_config,
-            prefetch_threshold,
-            prefetch_timeout_base,
-            prefetch_timeout_per_ki_token,
-            hicache_storage_pass_prefix_keys,
-        ) = self._parse_storage_backend_extra_config(
-            server_args.hicache_storage_backend_extra_config
-        )
+        # Defaults for fields that attach_storage_backend will set.
+        self.enable_storage = False
+        self.enable_storage_metrics = False
         self.is_prefetch_timeout = self._prefetch_timeout_check_linear_func
         self.prefetch_stop_policy = server_args.hicache_storage_prefetch_policy
 
@@ -109,30 +101,14 @@ class HiMambaRadixCache(MambaRadixCache):
             load_cache_event=self.load_cache_event,
             write_policy=server_args.hicache_write_policy,
             io_backend=server_args.hicache_io_backend,
-            storage_backend=server_args.hicache_storage_backend,
-            prefetch_threshold=prefetch_threshold,
-            model_name=server_args.served_model_name,
-            storage_backend_extra_config=extra_config,
             pp_rank=params.pp_rank,
             pp_size=params.pp_size,
-        )
-        self._apply_storage_runtime_config(
-            storage_backend=server_args.hicache_storage_backend,
-            prefetch_threshold=prefetch_threshold,
-            prefetch_timeout_base=prefetch_timeout_base,
-            prefetch_timeout_per_ki_token=prefetch_timeout_per_ki_token,
-            hicache_storage_pass_prefix_keys=hicache_storage_pass_prefix_keys,
-            enable_storage=self.enable_storage,
-            enable_storage_metrics=self.enable_storage_metrics,
-            extra_metric_labels=self.extra_metric_labels,
         )
 
         self.ongoing_write_through = {}
         self.ongoing_load_back = {}
         self.ongoing_prefetch = {}
         self.ongoing_backup = {}
-        # track per-request tokens loaded from storage (L3 hits)
-        # key: request_id, value: number of tokens actually loaded from storage
         self.prefetch_loaded_tokens_by_reqid: dict[str, int] = {}
 
         self.write_through_threshold = (
@@ -147,6 +123,19 @@ class HiMambaRadixCache(MambaRadixCache):
         atexit.register(self.shutdown)
 
         super().__init__(params=params)
+
+        # Attach storage backend if configured — single entry point for both
+        # init and runtime attach (follows HiCacheController's pattern).
+        if server_args.hicache_storage_backend is not None:
+            ok, msg = self.attach_storage_backend(
+                storage_backend=server_args.hicache_storage_backend,
+                storage_backend_extra_config_json=server_args.hicache_storage_backend_extra_config,
+                served_model_name=server_args.served_model_name,
+                hicache_storage_prefetch_policy=server_args.hicache_storage_prefetch_policy,
+                hicache_write_policy=server_args.hicache_write_policy,
+            )
+            if not ok:
+                raise ValueError(msg)
 
     def reset(self) -> None:
         TreeNode.counter = 0
@@ -345,6 +334,27 @@ class HiMambaRadixCache(MambaRadixCache):
 
         if self.enable_storage:
             self.drain_storage_control_queues()
+        if not self.cache_controller._warmup_done:
+            results, _ = self.cache_controller.drain_warmup()
+            for result in results:
+                try:
+                    key = RadixKey(
+                        token_ids=result.token_ids, extra_key=result.extra_key
+                    )
+                    matched = self._insert_helper_host(
+                        self.root_node,
+                        key,
+                        result.host_indices,
+                        result.hash_chain,
+                        priority=result.priority,
+                    )
+                    if matched > 0:
+                        self.cache_controller.mem_pool_host.free(
+                            result.host_indices[:matched]
+                        )
+                except Exception:
+                    logger.exception("Warmup: failed to insert entry into tree.")
+                    self.cache_controller.mem_pool_host.free(result.host_indices)
         if self.enable_storage_metrics:
             self.storage_metrics_collector.log_storage_metrics(
                 self.cache_controller.storage_backend.get_stats()
@@ -1048,6 +1058,19 @@ class HiMambaRadixCache(MambaRadixCache):
 
     # ---- L3 Support ----
 
+    def _create_warmup_tp_group(self):
+        """Create a separate gloo TP group for warmup thread sync, or None."""
+        if self.tp_world_size <= 1:
+            return None
+        from sglang.srt.distributed.parallel_state import (
+            create_custom_parallel_group,
+        )
+
+        return create_custom_parallel_group(
+            group_ranks=torch.distributed.get_process_group_ranks(self.tp_group),
+            backend="gloo",
+        )
+
     def shutdown(self):
         try:
             if self.enable_storage:
@@ -1071,8 +1094,14 @@ class HiMambaRadixCache(MambaRadixCache):
             self.page_size / 1024 * prefetch_timeout_per_ki_token
         )
 
-        storage_metrics_collector = None
-        if enable_storage_metrics:
+        self.enable_storage = enable_storage
+        self.prefetch_threshold = prefetch_threshold
+        self.prefetch_timeout_base = prefetch_timeout_base
+        self.prefetch_timeout_per_page = prefetch_timeout_per_page
+        self.hicache_storage_pass_prefix_keys = hicache_storage_pass_prefix_keys
+        self.enable_storage_metrics = enable_storage_metrics
+
+        if self.enable_storage_metrics:
             labels = {
                 "storage_backend": storage_backend,
                 "tp_rank": self.cache_controller.tp_rank,
@@ -1082,18 +1111,18 @@ class HiMambaRadixCache(MambaRadixCache):
             }
             if extra_metric_labels:
                 labels.update(extra_metric_labels)
-            storage_metrics_collector = StorageMetricsCollector(labels=labels)
-
-        self.enable_storage = enable_storage
-        self.prefetch_threshold = prefetch_threshold
-        self.prefetch_timeout_base = prefetch_timeout_base
-        self.prefetch_timeout_per_page = prefetch_timeout_per_page
-        self.hicache_storage_pass_prefix_keys = hicache_storage_pass_prefix_keys
-        self.enable_storage_metrics = enable_storage_metrics
-        if self.enable_storage_metrics:
-            self.storage_metrics_collector = storage_metrics_collector
-        else:
-            self.storage_metrics_collector = None
+            existing_collector = getattr(self, "storage_metrics_collector", None)
+            if existing_collector is None:
+                self.storage_metrics_collector = StorageMetricsCollector(labels=labels)
+            elif set(existing_collector.labels.keys()) == set(labels.keys()):
+                existing_collector.labels = labels
+            else:
+                logger.warning(
+                    "Storage metrics labels changed (%s -> %s). Keep existing labels to "
+                    "avoid duplicate metric registration.",
+                    sorted(existing_collector.labels.keys()),
+                    sorted(labels.keys()),
+                )
 
     def attach_storage_backend(
         self,
@@ -1168,6 +1197,10 @@ class HiMambaRadixCache(MambaRadixCache):
                 f"'{storage_backend_extra_config_json}': {e}",
             )
 
+        warmup_ratio = float(extra_config.pop("warmup_ratio", 0.8))
+        if warmup_ratio < 0 or warmup_ratio >= 1:
+            raise ValueError(f"warmup_ratio must be in [0, 1), got {warmup_ratio}")
+
         try:
             self.cache_controller.attach_storage_backend(
                 storage_backend=storage_backend,
@@ -1191,9 +1224,15 @@ class HiMambaRadixCache(MambaRadixCache):
             enable_storage_metrics=self._enable_metrics_flag,
             extra_metric_labels=self.extra_metric_labels,
         )
+
+        # Start warmup (no-op when warmup_ratio <= 0).
+        self.cache_controller.start_warmup(warmup_ratio, self._create_warmup_tp_group())
+
         return True, "Attached HiCache storage backend successfully."
 
     def detach_storage_backend(self) -> tuple:
+        self.cache_controller.stop_warmup()
+
         try:
             self._drain_storage_control_queues_local()
             self.cache_controller.detach_storage_backend()
@@ -1344,6 +1383,13 @@ class HiMambaRadixCache(MambaRadixCache):
             except Exception as e:
                 logger.error(f"Invalid backend extra config JSON: {e}")
                 raise e
+        if extra_config is None:
+            extra_config = {}
+        if not isinstance(extra_config, dict):
+            raise ValueError(
+                "storage_backend_extra_config must decode to a JSON object/dict, "
+                f"got {type(extra_config).__name__}"
+            )
 
         prefetch_threshold = extra_config.pop("prefetch_threshold", 256)
         prefetch_timeout_base = extra_config.pop("prefetch_timeout_base", 1)
@@ -1495,6 +1541,8 @@ class HiMambaRadixCache(MambaRadixCache):
             node.key,
             node.hash_value,
             prefix_keys,
+            priority=0,
+            extra_key=node.key.extra_key,
         )
         self.ongoing_backup[operation_id] = node
         self._protect_host_node(node)
@@ -1595,7 +1643,12 @@ class HiMambaRadixCache(MambaRadixCache):
         return True
 
     def _insert_helper_host(
-        self, node: TreeNode, key: RadixKey, host_value, hash_value
+        self,
+        node: TreeNode,
+        key: RadixKey,
+        host_value,
+        hash_value,
+        priority: Optional[int] = None,
     ):
         node.last_access_time = get_last_access_time()
         if len(key) == 0:
@@ -1637,7 +1690,8 @@ class HiMambaRadixCache(MambaRadixCache):
                 child_key = self.get_child_key_fn(key)
 
         if len(key):
-            new_node = TreeNode()
+            node_priority = node.priority if priority is None else int(priority)
+            new_node = TreeNode(priority=node_priority)
             new_node.parent = node
             new_node.key = key
             new_node.value = None

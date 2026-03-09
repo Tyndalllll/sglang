@@ -1,9 +1,12 @@
 import hashlib
+import json
 import logging
 import os
+import threading
+import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import Any, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import torch
 
@@ -60,8 +63,19 @@ class HiCacheStorageConfig:
 
 @dataclass
 class HiCacheStorageExtraInfo:
-    prefix_keys: Optional[List[str]] = (None,)
+    prefix_keys: Optional[List[str]] = None
     extra_info: Optional[dict] = None
+
+
+@dataclass
+class WarmupEntry:
+    """An entry available for warmup loading from storage."""
+
+    token_ids: List[Any]
+    hash_chain: List[str]
+    priority: int
+    num_tokens: int
+    extra_key: Optional[str] = None
 
 
 class HiCacheStorage(ABC):
@@ -177,6 +191,34 @@ class HiCacheStorage(ABC):
                 return i
         return len(keys)
 
+    def record_warmup_metadata(
+        self,
+        keys: List[str],
+        extra_info: Optional["HiCacheStorageExtraInfo"],
+    ):
+        """Record metadata for warmup after a successful batch write.
+
+        Called by the cache controller after each successful page backup batch.
+        Default implementation does nothing. Storage backends that support warmup
+        should override this to persist metadata for later enumeration.
+        """
+        pass
+
+    def list_warmup_entries(
+        self,
+        max_tokens: int = 0,
+    ) -> List[WarmupEntry]:
+        """List stored entries for warmup, ordered by priority desc then recency desc.
+
+        Args:
+            max_tokens: Max total tokens to return (0 = unlimited).
+
+        Returns:
+            List of WarmupEntry, sorted by priority desc then recency desc.
+            Storage backends that don't support warmup return [].
+        """
+        return []
+
     def clear(self) -> None:
         pass
 
@@ -207,8 +249,181 @@ class HiCacheFile(HiCacheStorage):
             os.makedirs(self.file_path)
             logger.info(f"Created HiCacheFile storage directory at {self.file_path}")
 
+        self._manifest_path = os.path.join(
+            self.file_path, f"__warmup_manifest__{self.config_suffix}.jsonl"
+        )
+        self._manifest_lock = threading.Lock()
+
     def _get_suffixed_key(self, key: str) -> str:
         return key + self.config_suffix
+
+    def _append_manifest(
+        self,
+        keys: List[str],
+        token_ids: List[Any],
+        priority: int,
+        extra_key: Optional[str],
+    ):
+        """Append an entry to the warmup manifest file."""
+        record = {
+            "hash_chain": keys,
+            "token_ids": token_ids,
+            "num_tokens": len(token_ids),
+            "priority": priority,
+            "timestamp": time.time(),
+            "extra_key": extra_key,
+        }
+        try:
+            with self._manifest_lock:
+                with open(self._manifest_path, "a") as f:
+                    f.write(json.dumps(record) + "\n")
+        except Exception:
+            logger.debug("Failed to append warmup manifest entry.", exc_info=True)
+
+    def record_warmup_metadata(
+        self,
+        keys: List[str],
+        extra_info: Optional[HiCacheStorageExtraInfo],
+    ):
+        """Record metadata for warmup after a successful batch write."""
+        if extra_info is None or extra_info.extra_info is None:
+            return
+        info = extra_info.extra_info
+        token_ids = info.get("token_ids")
+        priority = info.get("priority", 0)
+        extra_key = info.get("extra_key")
+        if token_ids is None:
+            return
+        self._append_manifest(keys, token_ids, priority, extra_key)
+
+    def _normalize_manifest_token_ids(
+        self, token_ids: List[Any]
+    ) -> Optional[List[Any]]:
+        normalized = []
+        for token in token_ids:
+            if isinstance(token, int):
+                normalized.append(token)
+                continue
+            if isinstance(token, tuple):
+                if not all(isinstance(x, int) for x in token):
+                    return None
+                normalized.append(token)
+                continue
+            if isinstance(token, list):
+                # JSON serializes Python tuples as lists.
+                if not all(isinstance(x, int) for x in token):
+                    return None
+                normalized.append(tuple(token))
+                continue
+            return None
+        return normalized
+
+    def _parse_warmup_manifest_line(
+        self, line: str, include_token_ids: bool
+    ) -> Optional[Tuple[Tuple[str, ...], Dict[str, Any]]]:
+        line = line.strip()
+        if not line:
+            return None
+        try:
+            record = json.loads(line)
+        except json.JSONDecodeError:
+            return None
+
+        hash_chain = record.get("hash_chain")
+        token_ids = record.get("token_ids")
+        if not isinstance(hash_chain, list) or len(hash_chain) == 0:
+            return None
+        if not isinstance(token_ids, list):
+            return None
+        token_ids = self._normalize_manifest_token_ids(token_ids)
+        if token_ids is None:
+            return None
+
+        if not all(isinstance(h, str) for h in hash_chain):
+            return None
+        dedup_key = tuple(hash_chain)
+
+        extra_key = record.get("extra_key", None)
+        if extra_key is not None and not isinstance(extra_key, str):
+            return None
+
+        try:
+            priority = int(record.get("priority", 0))
+            timestamp = float(record.get("timestamp", 0))
+            num_tokens = int(record.get("num_tokens", len(token_ids)))
+        except (TypeError, ValueError):
+            return None
+
+        if num_tokens < 0:
+            return None
+
+        num_tokens = min(num_tokens, len(token_ids))
+        parsed = {
+            "hash_chain": hash_chain,
+            "priority": priority,
+            "timestamp": timestamp,
+            "num_tokens": num_tokens,
+            "extra_key": extra_key,
+        }
+        if include_token_ids:
+            parsed["token_ids"] = token_ids[:num_tokens]
+        return dedup_key, parsed
+
+    def list_warmup_entries(
+        self,
+        max_tokens: int = 0,
+    ) -> List[WarmupEntry]:
+        """Read manifest in one pass and return deduped, sorted entries."""
+        if not os.path.exists(self._manifest_path):
+            return []
+
+        # Single pass: read all records, deduplicate (last write wins).
+        latest_by_key: Dict[Tuple[str, ...], Dict[str, Any]] = {}
+        try:
+            with self._manifest_lock:
+                with open(self._manifest_path, "r") as f:
+                    for line in f:
+                        parsed = self._parse_warmup_manifest_line(
+                            line, include_token_ids=True
+                        )
+                        if parsed is None:
+                            continue
+                        dedup_key, record = parsed
+                        latest_by_key[dedup_key] = record
+        except Exception:
+            logger.warning("Failed to read warmup manifest.", exc_info=True)
+            return []
+
+        if not latest_by_key:
+            return []
+
+        # Sort by (priority desc, timestamp desc).
+        ranked = sorted(
+            latest_by_key.items(),
+            key=lambda kv: (kv[1]["priority"], kv[1]["timestamp"]),
+            reverse=True,
+        )
+
+        entries: List[WarmupEntry] = []
+        total_tokens = 0
+        for _dedup_key, record in ranked:
+            num_tokens = record["num_tokens"]
+            if max_tokens > 0 and total_tokens + num_tokens > max_tokens:
+                break
+            entries.append(
+                WarmupEntry(
+                    token_ids=record["token_ids"],
+                    hash_chain=record["hash_chain"],
+                    priority=record["priority"],
+                    num_tokens=num_tokens,
+                    extra_key=record.get("extra_key"),
+                )
+            )
+            total_tokens += num_tokens
+            if max_tokens > 0 and total_tokens >= max_tokens:
+                break
+
+        return entries
 
     def get(
         self,
