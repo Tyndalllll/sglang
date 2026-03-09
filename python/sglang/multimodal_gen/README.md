@@ -12,7 +12,12 @@ SGLang Diffusion has the following features:
   - Broad model support: Wan series, FastWan series, Hunyuan, Qwen-Image, Qwen-Image-Edit, Flux, Z-Image, GLM-Image
   - Fast inference speed: enpowered by highly optimized kernel from sgl-kernel and efficient scheduler loop
   - Ease of use: OpenAI-compatible api, CLI, and python sdk support
-  - Multi-platform support: NVIDIA GPUs (H100, H200, A100, B200, 4090) and AMD GPUs (MI300X, MI325X)
+  - Multi-platform support:
+    - NVIDIA GPUs (H100, H200, A100, B200, 4090)
+    - AMD GPUs (MI300X, MI325X)
+    - Moore Threads GPUs (MTT S5000)
+    - Ascend NPU (A2, A3)
+    - Apple Silicon (M-series via MPS)
 
 ### AMD/ROCm Support
 
