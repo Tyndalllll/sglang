@@ -79,6 +79,7 @@ from sglang.srt.managers.template_manager import TemplateManager
 from sglang.srt.managers.tokenizer_manager import TokenizerManager
 from sglang.srt.managers.tokenizer_manager_multiitem_mixin import ScoreResult
 from sglang.srt.model_loader.remote_instance_weight_loader_utils import (
+    parse_parallelism_config_from_scheduler_infos,
     parse_remote_instance_transfer_engine_info_from_scheduler_infos,
 )
 from sglang.srt.observability.trace import process_tracing_init, trace_set_thread_info
@@ -199,6 +200,9 @@ class Engine(EngineBase):
             parse_remote_instance_transfer_engine_info_from_scheduler_infos(
                 scheduler_init_result.scheduler_infos
             )
+        )
+        self.parallelism_config = parse_parallelism_config_from_scheduler_infos(
+            scheduler_infos
         )
 
         # Initialize ZMQ sockets
@@ -1172,7 +1176,11 @@ def _wait_for_scheduler_ready(
             raise RuntimeError(
                 "Initialization failed. Please see the error messages above."
             )
-        scheduler_infos.append(data)
+
+        if "_dp_scheduler_infos" in data:
+            scheduler_infos.extend(data["_dp_scheduler_infos"])
+        else:
+            scheduler_infos.append(data)
     return scheduler_infos
 
 
